@@ -339,12 +339,13 @@ func (c Config) RequestedScopes() []string {
 
 func (c Config) clientSettings() oidc.Settings {
 	return oidc.Settings{
-		Issuer:          c.Issuer,
-		ClientID:        c.ClientID,
-		ClientSecret:    c.ClientSecret,
-		TokenAuthMethod: c.TokenAuthMethod,
-		AllowHS256:      c.AllowHS256,
-		CAPEM:           c.CAPEM,
+		Issuer:           c.Issuer,
+		ClientID:         c.ClientID,
+		ClientSecret:     c.ClientSecret,
+		TokenAuthMethod:  c.TokenAuthMethod,
+		AllowHS256:       c.AllowHS256,
+		CAPEM:            c.CAPEM,
+		SchemelessIssuer: c.isGoogle(),
 	}
 }
 

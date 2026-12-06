@@ -63,6 +63,8 @@ func (c *Client) verifySignedUserInfo(ctx context.Context, raw string) (map[stri
 	if err != nil {
 		return nil, err
 	}
+	// Exact, even with SchemelessIssuer: Google's userinfo is plain JSON, so
+	// the schemeless form has never been seen here.
 	if iss, ok := claims["iss"]; ok && iss != c.settings.Issuer {
 		return nil, fmt.Errorf("%w: signed userinfo iss does not match the issuer", ErrInvalidToken)
 	}
@@ -167,9 +169,23 @@ func (s *KeySet) DescribeSkipped() string {
 	return fmt.Sprintf("%d key(s) the plugin cannot use: %s", len(s.Skipped), strings.Join(names, ", "))
 }
 
+// MatchIssuer reports whether an ID token's iss names the configured issuer:
+// exactly, or, with schemeless, as the issuer without its https:// prefix.
+// Google documents that its ID tokens carry "https://accounts.google.com or
+// accounts.google.com".
+func MatchIssuer(configured, iss string, schemeless bool) bool {
+	if iss == configured {
+		return true
+	}
+	return schemeless && iss == strings.TrimPrefix(configured, "https://")
+}
+
+// checkClaims validates the ID token claims. A schemeless iss accepted under
+// SchemelessIssuer is replaced with the configured issuer, so the account key
+// built from iss stays the exact issuer.
 func (c *Client) checkClaims(claims map[string]any, expect Expectations) error {
 	iss, _ := claims["iss"].(string)
-	if iss != c.settings.Issuer {
+	if !MatchIssuer(c.settings.Issuer, iss, c.settings.SchemelessIssuer) {
 		return fmt.Errorf("%w: iss %q does not match the issuer", ErrInvalidToken, iss)
 	}
 	if !audienceContains(claims["aud"], c.settings.ClientID) {
@@ -211,6 +227,7 @@ func (c *Client) checkClaims(claims map[string]any, expect Expectations) error {
 			return fmt.Errorf("%w: nonce does not match", ErrInvalidToken)
 		}
 	}
+	claims["iss"] = c.settings.Issuer
 	return nil
 }
 

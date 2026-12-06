@@ -208,3 +208,43 @@ func TestPushAuthorizationRequiresHTTPSEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchIssuer(t *testing.T) {
+	tests := []struct {
+		name, configured, iss string
+		schemeless, want      bool
+	}{
+		{"exact", GoogleIssuer, GoogleIssuer, false, true},
+		{"Google's schemeless form", GoogleIssuer, "accounts.google.com", true, true},
+		{"schemeless form without the setting", GoogleIssuer, "accounts.google.com", false, false},
+		{"another host", GoogleIssuer, "evil.example", true, false},
+		{"a suffix of the host", GoogleIssuer, "google.com", true, false},
+		{"a shorter suffix of the host", GoogleIssuer, "s.google.com", true, false},
+		{"a longer host", GoogleIssuer, "evil.accounts.google.com", true, false},
+		{"trailing slash", GoogleIssuer, "accounts.google.com/", true, false},
+		{"http scheme", GoogleIssuer, "http://accounts.google.com", true, false},
+		{"empty iss", GoogleIssuer, "", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MatchIssuer(tt.configured, tt.iss, tt.schemeless); got != tt.want {
+				t.Errorf("MatchIssuer(%q, %q, %v) = %v, want %v", tt.configured, tt.iss, tt.schemeless, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCheckClaimsKeepsTheExactIssuer(t *testing.T) {
+	client := &Client{settings: Settings{Issuer: GoogleIssuer, ClientID: "silo", SchemelessIssuer: true}}
+	now := time.Now()
+	claims := map[string]any{
+		"iss": "accounts.google.com", "aud": "silo", "sub": "123",
+		"exp": float64(now.Add(time.Minute).Unix()), "iat": float64(now.Unix()),
+	}
+	if err := client.checkClaims(claims, Expectations{}); err != nil {
+		t.Fatalf("checkClaims: %v", err)
+	}
+	if claims["iss"] != GoogleIssuer {
+		t.Errorf("iss = %v after checkClaims, want %q", claims["iss"], GoogleIssuer)
+	}
+}

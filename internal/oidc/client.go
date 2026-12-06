@@ -138,6 +138,10 @@ type Settings struct {
 	AllowHS256 bool
 	// CAPEM adds PEM certificates to the system roots for every request.
 	CAPEM string
+	// SchemelessIssuer also accepts ID tokens whose iss is the issuer without
+	// its https:// prefix, which Google documents for its own ID tokens. Only
+	// Google's issuer sets it.
+	SchemelessIssuer bool
 }
 
 // Discovery is the subset of the OpenID Provider metadata the client uses.

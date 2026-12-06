@@ -93,6 +93,11 @@ role, and manages sessions. The plugin holds no Silo account logic.
   lost leaves revocations detectable, on the premise that Google does not
   rotate; if it did, a refusal after a lost answer would sign the person
   out. See [Google](#google).
+- Accepts Google ID tokens whose `iss` is `accounts.google.com`, a form
+  Google documents for its own tokens ("Always `https://accounts.google.com`
+  or `accounts.google.com`"), and keys the account by
+  `https://accounts.google.com` either way. Every other issuer must match
+  exactly.
 - Treats a refused refresh token as a revocation only while the token is
   known to be inside its lifetime, from the provider's `refresh_expires_in`
   (with Google's issuer, Google's `refresh_token_expires_in`, sent for

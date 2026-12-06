@@ -468,7 +468,9 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	}
 
 	claims := identity
-	if _, ok := claims["iss"]; !ok {
+	if iss, ok := claims["iss"].(string); !ok || oidc.MatchIssuer(cfg.Issuer, iss, cfg.isGoogle()) {
+		// A stored Google ID token may carry the schemeless issuer; the
+		// account key needs the exact one, as sign-in built it.
 		claims["iss"] = cfg.Issuer
 	}
 	claims["sub"] = stored.sub

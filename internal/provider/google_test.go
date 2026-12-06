@@ -493,3 +493,45 @@ func TestGoogleConnectionTestWarnsAboutAbsoluteLifetime(t *testing.T) {
 		t.Errorf("scopes message does not warn about the absolute lifetime: %q", msg)
 	}
 }
+
+// Google documents iss as "https://accounts.google.com or
+// accounts.google.com". The account key keeps the exact issuer either way.
+func TestGoogleSchemelessIssuer(t *testing.T) {
+	schemeless := func(idp *oidctest.IdP) func(map[string]any) {
+		bare := strings.TrimPrefix(idp.Issuer, "https://")
+		return func(claims map[string]any) { claims["iss"] = bare }
+	}
+	t.Run("Google: accepted, and the account key keeps the exact issuer", func(t *testing.T) {
+		idp := googleIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.MutateIDToken = schemeless(idp) })
+		p := newGoogleProvider(t, idp, baseSettings(idp))
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		if want := idp.Issuer + "|alice-sub"; account.GetExternalSubject() != want {
+			t.Fatalf("external subject = %q, want %q", account.GetExternalSubject(), want)
+		}
+		// A refreshed ID token in the same form.
+		requireStatus(t, checkAccount(t, p, account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+		// No ID token on refresh: the stored one's iss is reused.
+		idp.Set(func(idp *oidctest.IdP) { idp.OmitIDTokenOnRefresh = true })
+		requireStatus(t, checkAccount(t, p, account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	})
+	t.Run("Google with offline access off: accepted too", func(t *testing.T) {
+		idp := googleIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.MutateIDToken = schemeless(idp) })
+		cfg := baseSettings(idp)
+		cfg.connection["request_offline_access"] = false
+		p := newGoogleProvider(t, idp, cfg)
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		if want := idp.Issuer + "|alice-sub"; account.GetExternalSubject() != want {
+			t.Fatalf("external subject = %q, want %q", account.GetExternalSubject(), want)
+		}
+	})
+	t.Run("another issuer: refused", func(t *testing.T) {
+		idp := newIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.MutateIDToken = schemeless(idp) })
+		p := newProvider(t, baseSettings(idp))
+		requireDenial(t, signIn(t, p, idp, "alice").account, pluginv1.AuthDenial_AUTH_DENIAL_INVALID_CREDENTIALS, "does not match the issuer")
+	})
+}
