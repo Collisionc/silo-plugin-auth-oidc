@@ -89,6 +89,7 @@ func TestTokenResponseScopeAndExpiry(t *testing.T) {
 		{"refresh_expires_in", `{"refresh_token":"rt","refresh_expires_in":1800}`, true, now.Add(30 * time.Minute)},
 		{"refresh_expires_in as a string", `{"refresh_token":"rt","refresh_expires_in":"60"}`, true, now.Add(time.Minute)},
 		{"Keycloak offline token: 0 means no expiry", `{"refresh_token":"rt","refresh_expires_in":0}`, true, time.Time{}},
+		{"Google's refresh_token_expires_in is left to the caller", `{"refresh_token":"rt","scope":"openid","refresh_token_expires_in":86400}`, false, time.Time{}},
 		{"JWT refresh token exp", `{"refresh_token":"` + jwt(`{"exp":1800000600}`) + `"}`, true, time.Unix(1_800_000_600, 0)},
 		{"JWT refresh token without exp", `{"refresh_token":"` + jwt(`{"typ":"Offline"}`) + `"}`, true, time.Time{}},
 		{"no refresh token", `{"refresh_expires_in":1800}`, true, time.Time{}},

@@ -99,6 +99,10 @@ type Config struct {
 
 	AllowedGroups []string
 	AdminGroups   []string
+
+	// googleIssuer is the issuer that gets Google's handling; empty means
+	// oidc.GoogleIssuer. Only tests set another, through Provider.
+	googleIssuer string
 }
 
 // ParseConfig reads Configure or TestConnection entries. Missing keys take
@@ -281,16 +285,42 @@ func (c Config) Problems() []string {
 	return problems
 }
 
+// googleOffline reports whether offline access uses Google's method:
+// Request offline access is on and the issuer is exactly Google's. The
+// sign-in then sends access_type=offline without the offline_access scope,
+// keeps the refresh token Google returns without a scope check, and leaves
+// the stored refresh state alone when Google returns none. Every other
+// issuer keeps the scope method: a refresh token there without
+// offline_access granted may be bound to the browser session.
+func (c Config) googleOffline() bool {
+	return c.RequestOfflineAccess && c.isGoogle()
+}
+
+// isGoogle reports whether the issuer is exactly Google's.
+func (c Config) isGoogle() bool {
+	google := c.googleIssuer
+	if google == "" {
+		google = oidc.GoogleIssuer
+	}
+	return c.Issuer == google
+}
+
 // hasGroupRules reports whether allowed or admin groups are set.
 func (c Config) hasGroupRules() bool {
 	return len(c.AllowedGroups) > 0 || len(c.AdminGroups) > 0
 }
 
 // RequestedScopes returns the scopes to request: openid first, then the
-// configured scopes and the optional groups and offline_access toggles.
+// configured scopes and the optional groups and offline_access toggles. With
+// Google's method offline_access is never sent, not even from Scopes: Google
+// does not list it, and a third-party report has Google refusing it.
 func (c Config) RequestedScopes() []string {
 	scopes := []string{"openid"}
+	google := c.googleOffline()
 	add := func(scope string) {
+		if google && scope == "offline_access" {
+			return
+		}
 		if scope != "" && !slices.Contains(scopes, scope) {
 			scopes = append(scopes, scope)
 		}

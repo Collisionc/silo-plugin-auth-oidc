@@ -2,7 +2,7 @@
 
 First-party [Silo](https://github.com/Silo-Server/silo-server) plugin that lets
 people sign in with an OpenID Connect provider, such as Authelia, authentik,
-Pocket ID, Keycloak, Kanidm, Zitadel, or Tinyauth.
+Pocket ID, Keycloak, Kanidm, Zitadel, Tinyauth, or Google.
 
 The plugin talks to the provider and returns facts about the person: a stable
 account key, username, email, whether the provider verified the email, display
@@ -76,12 +76,28 @@ role, and manages sessions. The plugin holds no Silo account logic.
   answers that it cannot check instead of confirming the account.
 - Answers Silo's account re-checks by redeeming the stored refresh token,
   then re-applies the group rules. It keeps a refresh token only when
-  **Request offline access** is on and the provider granted `offline_access`.
+  **Request offline access** is on and the provider granted `offline_access`
+  (Google: see the next point).
   Without one, or once a refresh token is past its lifetime, it reports that
   it cannot check, and Silo gives the sessions an absolute age limit instead.
+- Uses Google's own method for offline access when the issuer is exactly
+  `https://accounts.google.com`. Google does not list the `offline_access`
+  scope and documents `access_type=offline` for refresh tokens, so the
+  plugin sends that instead of the scope and keeps the refresh token Google
+  returns. Google documents a refresh token only at the first code exchange,
+  so a sign-in without one leaves the stored refresh token in place, and the
+  plugin adds `consent` to the prompt on linking sign-ins and whenever
+  **Prompt** is set to consent. Google ends refresh tokens after six months
+  without use and documents no rotation, so there **Refresh token lifetime**
+  counts from the last successful refresh. A refresh whose answer the plugin
+  lost leaves revocations detectable, on the premise that Google does not
+  rotate; if it did, a refusal after a lost answer would sign the person
+  out. See [Google](#google).
 - Treats a refused refresh token as a revocation only while the token is
-  known to be inside its lifetime, from the provider's `refresh_expires_in`,
-  the `exp` of a JWT refresh token, or the **Refresh token lifetime**
+  known to be inside its lifetime, from the provider's `refresh_expires_in`
+  (with Google's issuer, Google's `refresh_token_expires_in`, sent for
+  time-based access), the
+  `exp` of a JWT refresh token, or the **Refresh token lifetime**
   setting. Providers refuse expired and revoked tokens with the same
   `invalid_grant` error, so without a lifetime a refusal only reports that
   the account cannot be checked. A refusal at or after the **Refresh token
@@ -114,7 +130,9 @@ certificate authority, paste the CA certificate into **Custom CA certificate**.
    tokens without it, but those end with the browser session, and the
    provider's refusal would sign the person out of Silo. Without offline
    access, Silo does not re-check accounts and gives their sessions an
-   absolute age limit.
+   absolute age limit. Google does not offer the `offline_access` scope; with
+   Google's issuer the plugin asks for a refresh token with `access_type=offline`
+   instead (see [Google](#google)).
 6. Make the provider's refresh-token lifetime longer than Silo's re-check
    interval (12 hours by default) plus about an hour. Silo re-checks an
    account when its session refreshes, and an hourly task re-checks accounts
@@ -149,10 +167,10 @@ certificate authority, paste the CA certificate into **Custom CA certificate**.
 | | `pushed_authorization` | `when_supported` | `when_supported` uses PAR when the provider offers it. `always` fails sign-in when the provider does not; use it when the provider requires PAR for Silo's client. `never` sends the request in the browser URL. Blank means `when_supported`. |
 | | `scopes` | `openid profile email` | `openid` is always sent. |
 | | `request_groups_scope` | off | Adds `groups`. |
-| | `request_offline_access` | off | Adds `offline_access`. Re-checks need it granted. |
+| | `request_offline_access` | off | Adds `offline_access`. Re-checks need it granted. With Google's issuer it sends `access_type=offline` instead. |
 | | `refresh_token_lifetime` | blank (unknown) | The provider's per-token refresh-token lifetime: whole days (`30d`, at most `9999d`), or hours and minutes (`12h`, `90m`, `1h30m`). Needed unless the provider reports it. Blank or `0` means unknown. |
 | | `refresh_token_max_lifetime` | blank (none) | The provider's absolute refresh-token cap counted from sign-in, in the same format. A refusal at or after it counts as expiry. Blank or `0` means none. |
-| | `prompt` | provider default | `login`, `select_account`, or `consent`. |
+| | `prompt` | provider default | `login`, `select_account`, or `consent`. A prompt Silo sends (`login` when linking, `select_account` to switch accounts) replaces it. With Google's offline access, the plugin adds `consent` to every linking sign-in, and to Silo's prompt while this is set to consent. |
 | | `provider_logout` | off | End the provider session on web sign-out. Register Silo's sign-in page as a post-logout redirect URI. |
 | | `ca_pem` | | Extra trusted CA certificates. |
 | | `allow_hs256` | off | Accept HS256 ID tokens. |
@@ -175,6 +193,57 @@ Silo accounts from the provider.
 | Zitadel | `https://zitadel.example` | Does not offer PAR, so sign-in uses the browser URL. Add scope `urn:zitadel:iam:org:projects:roles` and set the groups claim to `urn:zitadel:iam:org:project:roles`; role keys are the groups. Zitadel reports no refresh-token lifetime: enter its **Refresh Token Idle Expiration** (30 days by default) as **Refresh token lifetime** and its **Refresh Token Expiration** (90 days by default) as **Refresh token absolute lifetime**. The latter counts from sign-in however often the token rotates; without it, people are signed out of Silo when it ends. For provider sign-out, add Silo's sign-in page to the application's **Post Logout URIs**. |
 | Tinyauth | `https://tinyauth.example` | Turn on the groups scope; groups come from its LDAP backend. No logout endpoint. `sub` is derived from the username, so renaming a user in the directory disconnects their Silo account. |
 | Microsoft Entra ID | `https://login.microsoftonline.com/<tenant id>/v2.0` | Group object IDs. Single-tenant issuers only. |
+| Google | `https://accounts.google.com` | No groups claim. See [Google](#google) below. |
+
+### Google
+
+**Setup.** Leave the group rules empty: Google sends no groups claim. Google
+offers no PAR and no logout endpoint. Give Silo a Google Cloud project of its
+own, not only a client ID of its own: Google keeps consent per project, and
+revoking any app's access in a project ends the refresh tokens of every
+client in it, which the plugin reads as a revocation.
+
+**Offline access.** **Request offline access** sends `access_type=offline`
+instead of the `offline_access` scope, which Google does not list (a
+third-party report has Google refusing it). Google documents a refresh token
+only at the first code exchange, and shows its consent screen by itself only
+when the person has not yet granted the requested scopes to the project;
+`prompt=consent` asks again. So Silo needs a sign-in with consent whenever it
+holds no working token while the grant remains:
+
+- for people who signed in before offline access was on;
+- after the plugin is reinstalled, an administrator links an account, or an
+  account is linked by its email, for someone who had already granted the
+  project;
+- after a token is refused or expires.
+
+The plugin asks for consent on every linking sign-in, which covers an account
+unlinked and linked again; Silo refuses to link an identity the account still
+holds. For everyone else, set **Prompt** to consent until each person has
+signed in again, then clear it. That takes at least Silo's session age limit
+(`auth.refresh_token_expiry`), since people sign in again only when a session
+ends.
+
+A sign-in that brings no refresh token keeps the one Silo holds. If Google has
+stopped accepting it, the account stays unchecked until a sign-in with
+consent. The same happens when Silo loses its record of a re-check's answer:
+it then counts the next refusal as unsupported, and the plugin drops the
+refused token.
+
+**Lifetimes.** Enter `180d` as **Refresh token lifetime**: Google ends refresh
+tokens after six months without use, and with Google the plugin counts the
+lifetime from the last successful refresh, so a refusal within it counts as a
+revocation for as long as the account is re-checked. Leave **Refresh token
+absolute lifetime** blank, except for a project with user type External in
+Testing status that requests scopes beyond `openid`, `email` and `profile`
+(through **Scopes**, or `groups` when **Request groups scope** is on). Google
+ends those authorizations, and their refresh tokens, 7 days after consent, so
+enter `7d` there. Such a project also admits only its listed test users.
+
+**Token limits.** Google keeps at most 100 refresh tokens per Google Account
+and client ID, and has a larger limit per account across all clients; past
+either, it drops the oldest without warning. A token dropped within the
+lifetime reads as a revocation and signs the person out.
 
 ## Dependency Model
 
@@ -195,8 +264,10 @@ make build-all  # dist/plugin-<os>-<arch> for darwin/arm64, freebsd/amd64, freeb
 `internal/oidctest` runs an in-process OpenID provider over TLS for the tests.
 It covers the quirks listed above: userinfo-only claims, group claim shapes,
 key rotation, every accepted signature algorithm including HS256 and
-ML-DSA, refresh token rotation, missing endpoints, and a PAR endpoint with
-single-use, expiring request URIs.
+ML-DSA, refresh token rotation, missing endpoints, a PAR endpoint with
+single-use, expiring request URIs, and Google's offline access as Google
+documents it (`access_type=offline`, refresh tokens only with consent, no
+new refresh token on refresh).
 
 The ID token algorithms the plugin knows live in one table,
 `signatureAlgorithms` in `internal/oidc/algorithms.go`. Parsing, the accepted

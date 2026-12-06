@@ -1,0 +1,495 @@
+package provider
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	pluginv1 "github.com/Silo-Server/silo-plugin-sdk/pkg/pluginproto/silo/plugin/v1"
+
+	"github.com/Silo-Server/silo-plugin-auth-oidc/internal/oidc"
+	"github.com/Silo-Server/silo-plugin-auth-oidc/internal/oidctest"
+)
+
+// googleIdP starts a test provider in Google's mode.
+func googleIdP(t *testing.T) *oidctest.IdP {
+	t.Helper()
+	idp := newIdP(t)
+	idp.Set(func(idp *oidctest.IdP) { idp.Google = true })
+	return idp
+}
+
+// newGoogleProvider is newProvider treating idp's issuer as Google's.
+func newGoogleProvider(t *testing.T, idp *oidctest.IdP, cfg settings) *Provider {
+	t.Helper()
+	p := googleProvider(idp)
+	if err := p.Configure(context.Background(), cfg.entries(t)); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	return p
+}
+
+// googleProvider is an unconfigured provider treating idp's issuer as
+// Google's.
+func googleProvider(idp *oidctest.IdP) *Provider {
+	p := New(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	p.googleIssuer = idp.Issuer
+	return p
+}
+
+// signInWith is signIn with the host's InitAuthorize fields (linking,
+// prompt) set by req.
+func signInWith(t *testing.T, p *Provider, idp *oidctest.IdP, login string, req *pluginv1.InitAuthorizeRequest) signInResult {
+	t.Helper()
+	req.RedirectUri, req.State = testRedirect, "host-state-"+login
+	init, err := p.InitAuthorize(context.Background(), req)
+	if err != nil {
+		t.Fatalf("InitAuthorize: %v", err)
+	}
+	code, state, err := idp.Login(init.GetAuthorizeUrl(), login)
+	if err != nil {
+		t.Fatalf("login at IdP: %v", err)
+	}
+	account, err := p.ExchangeCode(context.Background(), &pluginv1.ExchangeCodeRequest{
+		Code: code, State: state, RedirectUri: testRedirect, ProviderState: init.GetProviderState(),
+	})
+	if err != nil {
+		t.Fatalf("ExchangeCode: %v", err)
+	}
+	return signInResult{init: init, account: account}
+}
+
+func storedRefreshToken(account *pluginv1.AuthenticateResponse) string {
+	return account.GetRefreshState().GetFields()[refreshToken].GetStringValue()
+}
+
+func TestGoogleMethodOnlyForGooglesExactIssuer(t *testing.T) {
+	tests := []struct {
+		name       string
+		issuer     string
+		offline    bool
+		wantGoogle bool
+	}{
+		{"Google with offline access", "https://accounts.google.com", true, true},
+		{"Google without offline access", "https://accounts.google.com", false, false},
+		{"Google's issuer with a trailing slash", "https://accounts.google.com/", true, false},
+		{"another issuer", "https://kc.example/realms/silo", true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := ParseConfig(settings{connection: map[string]any{
+				"issuer_url": tt.issuer, "request_offline_access": tt.offline,
+				// A scope typed into Scopes is dropped too with Google's method.
+				"scopes": "openid email offline_access",
+			}}.entries(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.googleOffline(); got != tt.wantGoogle {
+				t.Errorf("googleOffline = %v, want %v", got, tt.wantGoogle)
+			}
+			if got := slices.Contains(cfg.RequestedScopes(), "offline_access"); got == tt.wantGoogle {
+				t.Errorf("RequestedScopes = %v; offline_access must be sent exactly when Google's method is not used", cfg.RequestedScopes())
+			}
+		})
+	}
+}
+
+func TestKeepRefreshTokenByMethod(t *testing.T) {
+	// Google grants no offline_access scope; its answer names the granted
+	// email and profile scopes by URL.
+	token := &oidc.TokenResponse{RefreshToken: "rt",
+		Scope: "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile"}
+	google := Config{Issuer: oidc.GoogleIssuer, RequestOfflineAccess: true}
+	if !keepRefreshToken(google, token) {
+		t.Error("Google's method refused a refresh token Google returned")
+	}
+	scope := Config{Issuer: "https://kc.example/realms/silo", RequestOfflineAccess: true}
+	if keepRefreshToken(scope, token) {
+		t.Error("the scope method kept a refresh token without offline_access granted")
+	}
+	// With Request offline access off nothing is kept, not even a token
+	// with offline_access granted (typed into Scopes) or one from Google.
+	granted := &oidc.TokenResponse{RefreshToken: "rt", Scope: "openid offline_access"}
+	if keepRefreshToken(Config{Issuer: "https://kc.example/realms/silo"}, granted) {
+		t.Error("a refresh token with offline_access granted was kept with Request offline access off")
+	}
+	if keepRefreshToken(Config{Issuer: oidc.GoogleIssuer}, token) {
+		t.Error("a Google refresh token was kept with Request offline access off")
+	}
+}
+
+func TestGoogleSignInKeepsRefreshTokenAndChecks(t *testing.T) {
+	idp := googleIdP(t)
+	p := newGoogleProvider(t, idp, baseSettings(idp))
+	result := signIn(t, p, idp, "alice")
+	requireAccount(t, result.account)
+
+	query := mustQuery(t, result.init.GetAuthorizeUrl())
+	if query.Get("access_type") != "offline" {
+		t.Errorf("access_type = %q, want offline", query.Get("access_type"))
+	}
+	if slices.Contains(strings.Fields(query.Get("scope")), "offline_access") {
+		t.Errorf("scope %q carries offline_access, which Google does not list", query.Get("scope"))
+	}
+	if query.Has("prompt") {
+		t.Errorf("an ordinary sign-in sent prompt %q", query.Get("prompt"))
+	}
+	refresh := storedRefreshToken(result.account)
+	if refresh == "" {
+		t.Fatal("the refresh token Google returned was not kept")
+	}
+
+	// The test provider's refresh answer carries an ID token and no refresh
+	// token; Google's may carry an ID token.
+	resp := checkAccount(t, p, result.account)
+	requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	if got := storedRefreshToken(resp.GetAccount()); got != refresh {
+		t.Error("the refresh token changed after a refresh that returned none")
+	}
+	if resp.GetAccount().GetExternalSubject() != result.account.GetExternalSubject() {
+		t.Errorf("external subject = %q, want %q", resp.GetAccount().GetExternalSubject(), result.account.GetExternalSubject())
+	}
+	// And again with the state the check handed back: the token stays valid.
+	requireStatus(t, checkAccount(t, p, resp.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+
+	t.Run("a refreshed ID token without the profile claims", func(t *testing.T) {
+		// Google does not guarantee name and picture in a refreshed ID token.
+		idp.Set(func(idp *oidctest.IdP) {
+			idp.MutateIDToken = func(claims map[string]any) { delete(claims, "name"); delete(claims, "picture") }
+		})
+		t.Cleanup(func() { idp.Set(func(idp *oidctest.IdP) { idp.MutateIDToken = nil }) })
+		resp := checkAccount(t, p, result.account)
+		requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+		if resp.GetAccount().GetExternalSubject() != result.account.GetExternalSubject() {
+			t.Errorf("external subject = %q", resp.GetAccount().GetExternalSubject())
+		}
+	})
+	t.Run("without an ID token in the refresh answer", func(t *testing.T) {
+		idp.Set(func(idp *oidctest.IdP) { idp.OmitIDTokenOnRefresh = true })
+		t.Cleanup(func() { idp.Set(func(idp *oidctest.IdP) { idp.OmitIDTokenOnRefresh = false }) })
+		requireStatus(t, checkAccount(t, p, result.account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	})
+}
+
+// The test provider's Google mode issues refresh tokens only for
+// access_type=offline, as Google documents.
+func TestGoogleModeNeedsAccessTypeOffline(t *testing.T) {
+	idp := googleIdP(t)
+	cfg := baseSettings(idp)
+	cfg.connection["request_offline_access"] = false
+	p := newGoogleProvider(t, idp, cfg)
+	result := signIn(t, p, idp, "alice")
+	requireAccount(t, result.account)
+	if mustQuery(t, result.init.GetAuthorizeUrl()).Has("access_type") {
+		t.Fatal("access_type was sent with Request offline access off")
+	}
+	if n := idp.IssuedRefreshTokens(); n != 0 {
+		t.Errorf("the test provider issued %d refresh token(s) without access_type=offline", n)
+	}
+	// With offline access off, a Google sign-in still replaces the stored
+	// state, so an old refresh token is dropped rather than kept.
+	if result.account.GetRefreshState() == nil {
+		t.Fatal("a Google sign-in with offline access off left refresh_state unset")
+	}
+	requireStateKeys(t, result.account.GetRefreshState(), refreshIDToken, refreshSubject)
+}
+
+func TestScopeMethodOnGoogleIsRefused(t *testing.T) {
+	// Without the issuer match, the plugin sends offline_access, and the
+	// test provider's Google mode refuses it with invalid_scope, as a
+	// third-party report has Google doing.
+	idp := newIdP(t)
+	idp.Set(func(idp *oidctest.IdP) { idp.Google = true })
+	p := newProvider(t, baseSettings(idp))
+	init, err := p.InitAuthorize(context.Background(), &pluginv1.InitAuthorizeRequest{RedirectUri: testRedirect, State: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if query := mustQuery(t, init.GetAuthorizeUrl()); query.Has("access_type") {
+		t.Errorf("the scope method sent access_type=%q", query.Get("access_type"))
+	}
+	if _, _, err := idp.Login(init.GetAuthorizeUrl(), "alice"); err == nil {
+		t.Error("the test provider accepted offline_access in Google's mode")
+	}
+	msg := stepsByID(runTest(t, New(nil), baseSettings(idp)))[stepScopes].GetMessage()
+	if !strings.Contains(msg, "Not advertised by the provider: offline_access") {
+		t.Errorf("the scope method's connection test does not report offline_access as unadvertised: %q", msg)
+	}
+}
+
+func TestGoogleHasNoProviderSignOut(t *testing.T) {
+	idp := googleIdP(t)
+	cfg := baseSettings(idp)
+	cfg.connection["provider_logout"] = true
+	p := newGoogleProvider(t, idp, cfg)
+	account := signIn(t, p, idp, "alice").account
+	requireAccount(t, account)
+	end, err := p.EndSessionUrl(context.Background(), &pluginv1.AuthEndSessionUrlRequest{RefreshState: account.GetRefreshState()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end.GetUrl() != "" {
+		t.Errorf("end-session URL = %q; Google has no end_session_endpoint", end.GetUrl())
+	}
+}
+
+func TestGoogleSignInWithoutRefreshTokenKeepsStoredState(t *testing.T) {
+	idp := googleIdP(t)
+	p := newGoogleProvider(t, idp, baseSettings(idp))
+	first := signIn(t, p, idp, "alice").account
+	requireAccount(t, first)
+	if storedRefreshToken(first) == "" {
+		t.Fatal("the consent sign-in kept no refresh token")
+	}
+
+	// alice has consented, so Google returns no refresh token now.
+	second := signIn(t, p, idp, "alice").account
+	requireAccount(t, second)
+	if second.GetRefreshState() != nil {
+		t.Fatalf("a sign-in without a refresh token sent refresh_state %v; unset keeps the stored one", second.GetRefreshState().AsMap())
+	}
+
+	t.Run("the scope method still replaces the state", func(t *testing.T) {
+		idp := newIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.OmitRefreshToken = true })
+		p := newProvider(t, baseSettings(idp))
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		if account.GetRefreshState() == nil {
+			t.Fatal("the scope method left refresh_state unset")
+		}
+		requireStateKeys(t, account.GetRefreshState(), refreshIDToken, refreshSubject)
+	})
+}
+
+func TestGooglePrompt(t *testing.T) {
+	tests := []struct {
+		name       string
+		host       string
+		configured string
+		linking    bool
+		want       string
+	}{
+		{"ordinary sign-in", "", "", false, ""},
+		{"linking sign-in", "", "", true, "consent"},
+		{"linking sign-in with the host's login", "login", "", true, "login consent"},
+		{"Prompt setting consent", "consent", "consent", false, "consent"},
+		{"Prompt setting consent with the host's select_account", "select_account", "consent", false, "select_account consent"},
+		{"Prompt setting login with the host's select_account", "select_account", "login", false, "select_account"},
+		{"consent already there", "login consent", "consent", true, "login consent"},
+		{"none is left alone", "none", "consent", true, "none"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := googlePrompt(tt.host, tt.configured, tt.linking); got != tt.want {
+				t.Errorf("googlePrompt(%q, %q, %v) = %q, want %q", tt.host, tt.configured, tt.linking, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGoogleConsentPrompts(t *testing.T) {
+	t.Run("a relink after an unlink asks for consent and gets a refresh token", func(t *testing.T) {
+		// Unlinking deletes Silo's stored state, but alice's grant at Google
+		// remains, so only a sign-in with consent brings a token. Silo
+		// refuses a linking sign-in for an identity the account still
+		// holds, so this covers only an unlinked account.
+		idp := googleIdP(t)
+		p := newGoogleProvider(t, idp, baseSettings(idp))
+		requireAccount(t, signIn(t, p, idp, "alice").account)
+		linked := signInWith(t, p, idp, "alice", &pluginv1.InitAuthorizeRequest{Linking: true, Prompt: "login"})
+		requireAccount(t, linked.account)
+		if got := mustQuery(t, linked.init.GetAuthorizeUrl()).Get("prompt"); got != "login consent" {
+			t.Errorf("linking prompt = %q, want %q", got, "login consent")
+		}
+		if storedRefreshToken(linked.account) == "" {
+			t.Fatal("the linking sign-in kept no refresh token")
+		}
+		requireStatus(t, checkAccount(t, p, linked.account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	})
+	t.Run("a token lost while the grant remains needs Prompt consent", func(t *testing.T) {
+		idp := googleIdP(t)
+		p := newGoogleProvider(t, idp, baseSettings(idp))
+		requireAccount(t, signIn(t, p, idp, "alice").account)
+		idp.Revoke()
+		if state := signIn(t, p, idp, "alice").account.GetRefreshState(); state != nil {
+			t.Fatalf("an ordinary sign-in after consent sent refresh_state %v", state.AsMap())
+		}
+		cfg := baseSettings(idp)
+		cfg.connection["prompt"] = "consent"
+		consenting := newGoogleProvider(t, idp, cfg)
+		account := signIn(t, consenting, idp, "alice").account
+		requireAccount(t, account)
+		if storedRefreshToken(account) == "" {
+			t.Fatal("a sign-in with Prompt consent kept no refresh token")
+		}
+	})
+	t.Run("Google asks for consent by itself once the grant is gone", func(t *testing.T) {
+		idp := googleIdP(t)
+		p := newGoogleProvider(t, idp, baseSettings(idp))
+		requireAccount(t, signIn(t, p, idp, "alice").account)
+		idp.ForgetConsent("alice")
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		if storedRefreshToken(account) == "" {
+			t.Fatal("the first sign-in after the grant was removed kept no refresh token")
+		}
+	})
+	t.Run("Prompt consent survives the host's prompt", func(t *testing.T) {
+		idp := googleIdP(t)
+		cfg := baseSettings(idp)
+		cfg.connection["prompt"] = "consent"
+		p := newGoogleProvider(t, idp, cfg)
+		requireAccount(t, signIn(t, p, idp, "alice").account)
+		switched := signInWith(t, p, idp, "alice", &pluginv1.InitAuthorizeRequest{Prompt: "select_account"})
+		requireAccount(t, switched.account)
+		if got := mustQuery(t, switched.init.GetAuthorizeUrl()).Get("prompt"); got != "select_account consent" {
+			t.Errorf("prompt = %q, want %q", got, "select_account consent")
+		}
+		if storedRefreshToken(switched.account) == "" {
+			t.Fatal("a sign-in with consent kept no refresh token")
+		}
+	})
+	t.Run("other issuers keep the host's prompt as it is", func(t *testing.T) {
+		idp := newIdP(t)
+		cfg := baseSettings(idp)
+		cfg.connection["prompt"] = "consent"
+		p := newProvider(t, cfg)
+		result := signInWith(t, p, idp, "alice", &pluginv1.InitAuthorizeRequest{Linking: true, Prompt: "login"})
+		if got := mustQuery(t, result.init.GetAuthorizeUrl()).Get("prompt"); got != "login" {
+			t.Errorf("prompt = %q, want login", got)
+		}
+	})
+}
+
+// Google's refresh tokens expire after six months without use, and Google
+// documents no rotation, so Refresh token lifetime counts from the last
+// successful refresh.
+func TestGoogleRefreshLifetimeCountsFromLastRefresh(t *testing.T) {
+	idp := googleIdP(t)
+	p := newGoogleProvider(t, idp, withLifetime(baseSettings(idp), "180d"))
+	account := signIn(t, p, idp, "alice").account
+	requireAccount(t, account)
+	// The consent sign-in was 200 days ago.
+	old := withStateFields(t, account, func(fields map[string]any) {
+		issuedAgo(200 * day)(fields)
+		grantedAgo(200 * day)(fields)
+	})
+
+	resp := checkAccount(t, p, old)
+	requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	issued := unixField(resp.GetAccount().GetRefreshState().GetFields()[refreshIssuedAt])
+	if time.Since(issued) > time.Minute {
+		t.Fatalf("refresh_issued_at = %v after a successful refresh, want about now", issued)
+	}
+	granted := unixField(resp.GetAccount().GetRefreshState().GetFields()[refreshGrantedAt])
+	if time.Since(granted) < 199*day {
+		t.Errorf("refresh_granted_at moved to %v; it counts from sign-in", granted)
+	}
+
+	idp.Revoke()
+	// Refused a day after the last refresh: a revocation.
+	requireStatus(t, checkAccount(t, p, resp.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
+	// Never refreshed since the consent sign-in 200 days ago: expiry.
+	requireStatus(t, checkAccount(t, p, old), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+
+	t.Run("the scope method keeps counting from issue", func(t *testing.T) {
+		idp := newIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.EchoRefreshToken = true })
+		p := newProvider(t, withLifetime(baseSettings(idp), "180d"))
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		old := withStateFields(t, account, issuedAgo(200*day))
+		resp := checkAccount(t, p, old)
+		requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+		issued := unixField(resp.GetAccount().GetRefreshState().GetFields()[refreshIssuedAt])
+		if time.Since(issued) < 199*day {
+			t.Errorf("refresh_issued_at moved to %v for an unchanged token", issued)
+		}
+	})
+}
+
+func TestGoogleConnectionTestMessage(t *testing.T) {
+	idp := googleIdP(t)
+	p := googleProvider(idp)
+	// offline_access typed into Scopes is dropped, so nothing unadvertised
+	// is requested.
+	typed := baseSettings(idp)
+	typed.connection["scopes"] = "openid email profile offline_access"
+	blank := stepsByID(runTest(t, p, typed))[stepScopes].GetMessage()
+	for _, want := range []string{"access_type=offline", "Prompt to consent", "set it to 180d"} {
+		if !strings.Contains(blank, want) {
+			t.Errorf("scopes message lacks %q: %q", want, blank)
+		}
+	}
+	if strings.Contains(blank, "Not advertised") {
+		t.Errorf("scopes message reports a scope Google does not advertise: %q", blank)
+	}
+	set := stepsByID(runTest(t, p, withLifetime(baseSettings(idp), "180d")))[stepScopes].GetMessage()
+	if !strings.Contains(set, "Refresh token lifetime is 180d") {
+		t.Errorf("scopes message with the lifetime set = %q", set)
+	}
+}
+
+// Google sends refresh_token_expires_in only for time-based access. It is a
+// lifetime hint with Google's method alone.
+func TestGoogleRefreshTokenExpiresIn(t *testing.T) {
+	t.Run("Google: the hint makes a refusal inside it a revocation", func(t *testing.T) {
+		idp := googleIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.RefreshTokenExpiresIn = 3600 })
+		p := newGoogleProvider(t, idp, baseSettings(idp))
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		expires := unixField(account.GetRefreshState().GetFields()[refreshExpiresAt])
+		if until := time.Until(expires); until < 59*time.Minute || until > 61*time.Minute {
+			t.Fatalf("refresh_expires_at = %v, want about an hour from now", expires)
+		}
+		idp.Revoke()
+		requireStatus(t, checkAccount(t, p, account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
+	})
+	t.Run("another issuer: the field is not read", func(t *testing.T) {
+		idp := newIdP(t)
+		idp.Set(func(idp *oidctest.IdP) { idp.RefreshTokenExpiresIn = 3600 })
+		p := newProvider(t, baseSettings(idp))
+		account := signIn(t, p, idp, "alice").account
+		requireAccount(t, account)
+		requireStateKeys(t, account.GetRefreshState(), refreshToken, refreshIssuedAt, refreshGrantedAt, refreshIDToken, refreshSubject)
+		idp.Revoke()
+		requireStatus(t, checkAccount(t, p, account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+	})
+}
+
+// Google documents no rotation, so a refresh whose answer was lost is taken
+// to leave the stored token valid, and a later refusal inside the lifetime
+// is still a revocation.
+func TestGoogleLostRefreshAnswerKeepsRevocations(t *testing.T) {
+	idp := googleIdP(t)
+	p := newGoogleProvider(t, idp, withLifetime(baseSettings(idp), "180d"))
+	account := signIn(t, p, idp, "alice").account
+	requireAccount(t, account)
+	idp.Set(func(idp *oidctest.IdP) { idp.LoseRefreshResponse = 502 })
+	lost := checkAccount(t, p, account)
+	requireStatus(t, lost, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE)
+	if n := idp.IssuedRefreshTokens(); n != 1 {
+		t.Errorf("%d refresh tokens are live after the lost refresh, want the one from sign-in", n)
+	}
+	if !lost.GetAccount().GetRefreshState().GetFields()[refreshUncertain].GetBoolValue() {
+		t.Fatal("a lost refresh answer did not mark the state uncertain")
+	}
+	idp.Set(func(idp *oidctest.IdP) { idp.LoseRefreshResponse = 0 })
+	idp.Revoke()
+	requireStatus(t, checkAccount(t, p, lost.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
+}
+
+func TestGoogleConnectionTestWarnsAboutAbsoluteLifetime(t *testing.T) {
+	idp := googleIdP(t)
+	msg := stepsByID(runTest(t, googleProvider(idp), withMaxLifetime(withLifetime(baseSettings(idp), "180d"), "90d")))[stepScopes].GetMessage()
+	if !strings.Contains(msg, "Refresh token absolute lifetime is 90d") {
+		t.Errorf("scopes message does not warn about the absolute lifetime: %q", msg)
+	}
+}

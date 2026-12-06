@@ -38,7 +38,7 @@ const probeRedirectURI = "https://silo.invalid/api/v2/auth/oauth/0/callback"
 // client, so it neither uses nor changes the running configuration's caches.
 func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestConnectionRequest) (*pluginv1.AuthTestConnectionResponse, error) {
 	run := &testRun{}
-	cfg, err := ParseConfig(req.GetConfig())
+	cfg, err := p.parseConfig(req.GetConfig())
 	if err != nil {
 		run.fail(stepSettings, "Settings are valid", err.Error())
 		return run.response(), nil
@@ -189,7 +189,25 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 			scopeMessage += fmt.Sprintf(" Not advertised by the provider: %s. Some providers refuse the sign-in for unknown scopes.", strings.Join(missing, ", "))
 		}
 	}
-	if cfg.RequestOfflineAccess {
+	switch {
+	case cfg.googleOffline():
+		scopeMessage += " Google does not list the offline_access scope: Silo asks for a refresh token with access_type=offline instead." +
+			" Google documents a refresh token only at the first code exchange, and asks for consent by itself only when the person has not yet granted" +
+			" Silo's Google Cloud project, so each person needs one sign-in with consent before Silo can re-check them." +
+			" Linking sign-ins always ask for it; for people who already use Google with Silo, set Prompt to consent until everyone has signed in again." +
+			" Google's refresh tokens stop working after six months without use, and Silo counts Refresh token lifetime from the last successful refresh."
+		if cfg.RefreshTokenLifetime > 0 {
+			scopeMessage += fmt.Sprintf(" Refresh token lifetime is %s, so a refusal within it counts as a revocation.",
+				strings.TrimSpace(cfg.lifetimeInputs[labelRefreshLifetime]))
+		} else {
+			scopeMessage += " Refresh token lifetime is blank, so a refused token never signs anyone out; set it to 180d to detect revocations."
+		}
+		if cfg.RefreshTokenMaxLifetime > 0 {
+			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s, and a refusal after it never signs anyone out."+
+				" Google documents a fixed cap only for a project with user type External in Testing status that requests scopes beyond openid, email and profile:"+
+				" its tokens end 7 days after consent, so enter 7d there; otherwise clear it.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
+		}
+	case cfg.RequestOfflineAccess:
 		scopeMessage += " Silo re-checks accounts with the refresh token when the provider grants offline_access." +
 			" Its refresh-token lifetime must be longer than Silo's re-check interval plus about an hour." +
 			" A refused refresh token signs the person out of Silo only while the token is known to be inside its lifetime," +
@@ -203,7 +221,7 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 				" Keycloak reports one for offline tokens only when Offline Session Max Limited is on;" +
 				" otherwise enter the realm's Offline Session Idle (30d by default)."
 		}
-	} else {
+	default:
 		scopeMessage += " Without offline access Silo does not re-check accounts at the provider; their sessions get an absolute age limit."
 	}
 	run.pass(stepScopes, "Scopes", scopeMessage)

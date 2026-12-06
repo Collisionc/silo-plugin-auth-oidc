@@ -173,6 +173,11 @@ type TokenResponse struct {
 	// extension. Zero means unknown; Keycloak sends 0 for offline tokens that
 	// do not expire.
 	RefreshExpiresIn lenientSeconds `json:"refresh_expires_in"`
+	// RefreshTokenExpiresIn is Google's refresh token lifetime in seconds,
+	// sent only when the person granted time-based access. Zero means
+	// unknown. RefreshExpiry does not read it: the provider package reads it
+	// only for Google's issuer.
+	RefreshTokenExpiresIn lenientSeconds `json:"refresh_token_expires_in"`
 }
 
 // GrantsScope reports whether the response grants scope. A response without
@@ -580,6 +585,10 @@ func (c *Client) Prepare(ctx context.Context) error {
 	return err
 }
 
+// GoogleIssuer is Google's issuer, exactly as its discovery document gives
+// it.
+const GoogleIssuer = "https://accounts.google.com"
+
 // AuthRequest holds the parameters of one authorization request.
 type AuthRequest struct {
 	RedirectURI   string
@@ -589,6 +598,9 @@ type AuthRequest struct {
 	Scopes        []string
 	Prompt        string
 	LoginHint     string
+	// AccessType is Google's access_type parameter; offline asks Google for
+	// a refresh token. Empty sends none.
+	AccessType string
 }
 
 // values returns the authorization request parameters. The browser URL and
@@ -609,6 +621,9 @@ func (r AuthRequest) values(clientID string) url.Values {
 	}
 	if r.LoginHint != "" {
 		values.Set("login_hint", r.LoginHint)
+	}
+	if r.AccessType != "" {
+		values.Set("access_type", r.AccessType)
 	}
 	return values
 }

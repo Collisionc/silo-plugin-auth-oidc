@@ -6,9 +6,9 @@
   "category": "Sign-in",
   "presentation": {
     "display_name": "OpenID Connect Sign-in",
-    "summary": "Sign in to Silo with an OpenID Connect provider such as Authelia, authentik, Pocket ID, Keycloak, Kanidm, Zitadel or Tinyauth.",
+    "summary": "Sign in to Silo with an OpenID Connect provider such as Authelia, authentik, Pocket ID, Keycloak, Kanidm, Zitadel, Tinyauth or Google.",
     "description_markdown": "Adds a \"Sign in with ...\" button that sends people to your OpenID Connect provider. The plugin validates the provider's ID token, reads the person's details and groups, and applies the allowed-groups and admin-groups rules. Silo creates or links the account and manages sessions.",
-    "setup_markdown": "1. At your provider, create a confidential client for Silo and register the redirect URI shown on Silo's Sign-in settings page.\n2. Enter the issuer URL, client ID and client secret under **Provider connection**, then run the connection test.\n3. Set the allowed and admin groups under **Access rules** if your provider sends groups.\n4. To let Silo re-check accounts at the provider, turn on **Request offline access** and make the provider's refresh-token lifetime longer than Silo's re-check interval plus about an hour. Unless the provider reports that lifetime, enter it as **Refresh token lifetime** so Silo can tell a revoked token from an expired one. Authelia never reports it. Keycloak reports it for offline tokens only when Offline Session Max Limited is on; otherwise enter the realm's Offline Session Idle (30d by default). If the provider also caps refresh tokens at a fixed age from sign-in, as Zitadel's Refresh Token Expiration does, enter that cap as **Refresh token absolute lifetime**.\n5. If you turn on **Sign out at the provider**, register Silo's sign-in page as a post-logout redirect URI at the provider.\n6. **Pushed authorization requests** sends the sign-in request over the back channel when the provider offers it: choose Always if the provider requires it for Silo's client, or Never if the connection test reports that the provider refuses Silo there.",
+    "setup_markdown": "1. At your provider, create a confidential client for Silo and register the redirect URI shown on Silo's Sign-in settings page.\n2. Enter the issuer URL, client ID and client secret under **Provider connection**, then run the connection test.\n3. Set the allowed and admin groups under **Access rules** if your provider sends groups.\n4. To let Silo re-check accounts at the provider, turn on **Request offline access** (with Google it sends access_type=offline instead of the offline_access scope; enter 180d as **Refresh token lifetime** and see the README's Google notes) and make the provider's refresh-token lifetime longer than Silo's re-check interval plus about an hour. Unless the provider reports that lifetime, enter it as **Refresh token lifetime** so Silo can tell a revoked token from an expired one. Authelia never reports it. Keycloak reports it for offline tokens only when Offline Session Max Limited is on; otherwise enter the realm's Offline Session Idle (30d by default). If the provider also caps refresh tokens at a fixed age from sign-in, as Zitadel's Refresh Token Expiration does, enter that cap as **Refresh token absolute lifetime**.\n5. If you turn on **Sign out at the provider**, register Silo's sign-in page as a post-logout redirect URI at the provider.\n6. **Pushed authorization requests** sends the sign-in request over the back channel when the provider offers it: choose Always if the provider requires it for Silo's client, or Never if the connection test reports that the provider refuses Silo there.",
     "homepage_url": "https://github.com/Silo-Server/silo-plugin-auth-oidc",
     "source_url": "https://github.com/Silo-Server/silo-plugin-auth-oidc",
     "support_url": "https://github.com/Silo-Server/silo-plugin-auth-oidc/issues",
@@ -210,7 +210,7 @@
             "label": "Request offline access",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": false,
-            "description": "Adds offline_access. Silo re-checks accounts at the provider only when the provider grants it; otherwise sessions get an absolute age limit. The provider's refresh-token lifetime must be longer than Silo's re-check interval plus about an hour (Authelia's default of 90 minutes is too short). Leave it off for Kanidm, which refuses scopes missing from its scope map."
+            "description": "Adds offline_access. Silo re-checks accounts at the provider only when the provider grants it; otherwise sessions get an absolute age limit. The provider's refresh-token lifetime must be longer than Silo's re-check interval plus about an hour (Authelia's default of 90 minutes is too short). Leave it off for Kanidm, which refuses scopes missing from its scope map. With Google's issuer (https://accounts.google.com) it sends access_type=offline instead, and Google documents a refresh token only at a person's first sign-in to Silo's Google Cloud project; see Prompt."
           },
           {
             "key": "refresh_token_lifetime",
@@ -239,7 +239,7 @@
             "label": "Prompt",
             "control": "ADMIN_FORM_CONTROL_SELECT",
             "default_value": "",
-            "description": "Asks the provider to show its login or account picker every time.",
+            "description": "Asks the provider to show its login or account picker every time. A prompt Silo sends when linking or switching accounts replaces it. With Google and Request offline access, choose Consent to get refresh tokens from people who already granted Silo's Google Cloud project; it is then also added to Silo's prompts. Linking sign-ins with Google ask for consent either way.",
             "options": [
               {
                 "value": "",

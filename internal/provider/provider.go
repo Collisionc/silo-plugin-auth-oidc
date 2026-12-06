@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,10 @@ type Provider struct {
 
 	logger *slog.Logger
 
+	// googleIssuer is the issuer that gets Google's handling; empty means
+	// oidc.GoogleIssuer. Tests point it at the test provider.
+	googleIssuer string
+
 	mu     sync.Mutex
 	cfg    Config
 	client *oidc.Client
@@ -81,15 +86,23 @@ func New(logger *slog.Logger) *Provider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	cfg, _ := ParseConfig(nil)
-	return &Provider{logger: logger, cfg: cfg}
+	p := &Provider{logger: logger}
+	p.cfg, _ = p.parseConfig(nil)
+	return p
+}
+
+// parseConfig is ParseConfig with the provider's Google issuer.
+func (p *Provider) parseConfig(entries []*pluginv1.ConfigEntry) (Config, error) {
+	cfg, err := ParseConfig(entries)
+	cfg.googleIssuer = p.googleIssuer
+	return cfg, err
 }
 
 // Configure stores the settings from Runtime.Configure. It accepts empty and
 // incomplete settings and does no network I/O; problems surface at sign-in
 // and in TestConnection.
 func (p *Provider) Configure(_ context.Context, entries []*pluginv1.ConfigEntry) error {
-	cfg, err := ParseConfig(entries)
+	cfg, err := p.parseConfig(entries)
 	if err != nil {
 		return err
 	}
@@ -127,7 +140,9 @@ func (p *Provider) Authenticate(context.Context, *pluginv1.AuthenticateRequest) 
 }
 
 // InitAuthorize builds the authorization URL with PKCE S256 and a nonce, and
-// returns the verifier and nonce as provider_state for ExchangeCode. When
+// returns the verifier and nonce as provider_state for ExchangeCode. With
+// Google's offline method it adds access_type=offline, and consent to the
+// prompt where googlePrompt says so. When
 // pushed authorization requests are in use (see usePAR), it pushes the
 // parameters to the provider first, and the URL carries only client_id and
 // request_uri. A failed push fails the start; it is never retried as a
@@ -146,6 +161,11 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		prompt = req.GetPrompt()
+	}
+	var accessType string
+	if cfg.googleOffline() {
+		accessType = "offline"
+		prompt = googlePrompt(prompt, cfg.Prompt, req.GetLinking())
 	}
 	doc, err := client.Discovery(ctx)
 	if err != nil {
@@ -167,6 +187,7 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 		Scopes:        cfg.RequestedScopes(),
 		Prompt:        prompt,
 		LoginHint:     req.GetLoginHint(),
+		AccessType:    accessType,
 	}
 	par, err := usePAR(cfg, doc)
 	if err != nil {
@@ -194,6 +215,26 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 		return nil, status.Error(codes.Internal, "encode provider state")
 	}
 	return &pluginv1.InitAuthorizeResponse{AuthorizeUrl: authorizeURL, ProviderState: providerState}, nil
+}
+
+// googlePrompt returns the prompt for a sign-in with Google's offline
+// method. Google documents a refresh token only at the first code exchange,
+// and shows its consent screen by itself only when the person has not yet
+// granted the requested scopes to Silo's Google Cloud project; prompt=consent
+// asks again. So it adds consent to every linking sign-in, which covers an
+// account unlinked and linked again, and to every sign-in while the Prompt
+// setting includes consent, which a prompt sent by the host (login when
+// linking, select_account for Switch account) would otherwise replace. A
+// prompt of none is left alone: it must not show any page.
+func googlePrompt(prompt, configured string, linking bool) string {
+	values := strings.Fields(prompt)
+	if slices.Contains(values, "none") || slices.Contains(values, "consent") {
+		return prompt
+	}
+	if !linking && !slices.Contains(strings.Fields(configured), "consent") {
+		return prompt
+	}
+	return strings.Join(append(values, "consent"), " ")
 }
 
 // usePAR decides whether a sign-in pushes its authorization request. It
@@ -278,10 +319,19 @@ func (p *Provider) ExchangeCode(ctx context.Context, req *pluginv1.ExchangeCodeR
 	if err != nil {
 		return deny(pluginv1.AuthDenial_AUTH_DENIAL_PROVIDER_UNAVAILABLE, err.Error()), nil
 	}
+	if cfg.googleOffline() && token.RefreshToken == "" {
+		// Google documents a refresh token only at the first code exchange
+		// and says to keep it; it documents no revocation of the earlier one
+		// by a later sign-in. Leaving refresh_state unset keeps the stored
+		// state, so the account stays checkable; replacing it would drop the
+		// token.
+		p.logger.Debug("sign-in: Google returned no refresh token; the stored refresh state is kept")
+		return account, nil
+	}
 	state := refreshFields{idToken: token.IDToken, sub: sub}
 	if keepRefreshToken(cfg, token) {
 		state.refresh = token.RefreshToken
-		state.expiresAt = token.RefreshExpiry(time.Now())
+		state.expiresAt = refreshExpiry(cfg, token, time.Now())
 		state.issuedAt = requested
 		state.grantedAt = requested
 	} else if token.RefreshToken != "" {
@@ -406,7 +456,15 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 			state.issuedAt = requested
 		}
 		state.refresh = token.RefreshToken
-		state.expiresAt = token.RefreshExpiry(time.Now())
+		state.expiresAt = refreshExpiry(cfg, token, time.Now())
+	}
+	if cfg.googleOffline() {
+		// Google ends refresh tokens after six months without use and
+		// documents no rotation (its only sample refresh response, shown for
+		// DPoP, has no refresh token). Counting Refresh token lifetime from
+		// the last successful refresh keeps a refusal inside it a revocation
+		// for as long as the account is re-checked.
+		state.issuedAt = requested
 	}
 
 	claims := identity
@@ -475,8 +533,12 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 func (p *Provider) refreshRefused(cfg Config, stored refreshFields, tokenErr *oidc.OAuthError) pluginv1.CheckAccountStatus {
 	now := time.Now()
 	switch {
-	case stored.uncertain:
-		// An earlier refresh may have spent this token at the provider.
+	case stored.uncertain && !cfg.googleOffline():
+		// An earlier refresh may have spent this token at the provider. With
+		// Google's method this is taken not to happen: Google documents no
+		// rotation, so a lost answer is taken to leave the stored token
+		// valid. If Google did rotate, a refusal after a lost answer would
+		// sign the person out.
 		p.logger.Info("account check: provider refused a refresh token that an earlier, unanswered refresh may have spent; treating it as expired",
 			"detail", tokenErr.Description)
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
@@ -600,13 +662,34 @@ func grpcError(err error) error {
 	}
 }
 
+// refreshExpiry returns when the response's refresh token expires: from the
+// provider's hint (refresh_expires_in or a JWT exp), or with Google's method
+// from Google's refresh_token_expires_in, sent only for time-based access.
+// Another issuer's field of that name is not read: its meaning there is
+// unknown, and as a lifetime it would turn refusals into revocations.
+// Callers pass only responses that carry a refresh token.
+func refreshExpiry(cfg Config, token *oidc.TokenResponse, now time.Time) time.Time {
+	if at := token.RefreshExpiry(now); !at.IsZero() {
+		return at
+	}
+	if cfg.googleOffline() && token.RefreshTokenExpiresIn > 0 {
+		return now.Add(time.Duration(token.RefreshTokenExpiresIn) * time.Second)
+	}
+	return time.Time{}
+}
+
 // keepRefreshToken reports whether a sign-in's refresh token may be used for
 // re-checks: only when offline access was requested and not refused. Without
 // offline_access many providers (Keycloak, Kanidm) issue a refresh token tied
 // to the browser session, which the provider refuses once that session ends;
-// the refusal would read as a revocation.
+// the refusal would read as a revocation. Google does not list
+// offline_access and documents refresh tokens only for access_type=offline,
+// so with Google's method any refresh token it returns is kept.
 func keepRefreshToken(cfg Config, token *oidc.TokenResponse) bool {
-	return token.RefreshToken != "" && cfg.RequestOfflineAccess && token.GrantsScope("offline_access")
+	if token.RefreshToken == "" || !cfg.RequestOfflineAccess {
+		return false
+	}
+	return cfg.isGoogle() || token.GrantsScope("offline_access")
 }
 
 // refreshFields is the refresh_state: the refresh token, its expiry hint
@@ -615,7 +698,8 @@ func keepRefreshToken(cfg Config, token *oidc.TokenResponse) bool {
 // ID token for the end-session hint, and sub for checking refreshed tokens. A
 // state without refresh_token replaces an older one, so CheckAccount then
 // answers UNSUPPORTED instead of presenting a stale token; a refused or
-// expired token is cleared that way.
+// expired token is cleared that way. The exception is a Google sign-in that
+// returns no refresh token: it sends no state, keeping the stored one.
 type refreshFields struct {
 	refresh   string
 	expiresAt time.Time

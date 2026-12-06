@@ -53,6 +53,8 @@ type grant struct {
 	redirectURI   string
 	scope         string
 	refreshSerial int
+	// googleOffline marks a Google-mode code that earns a refresh token.
+	googleOffline bool
 }
 
 // pushedRequest is an authorization request stored by the PAR endpoint.
@@ -112,6 +114,10 @@ type IdP struct {
 	// ZeroRefreshExpiresIn sends refresh_expires_in 0, as Keycloak does for
 	// offline tokens while Offline Session Max Limited is off.
 	ZeroRefreshExpiresIn bool
+	// RefreshTokenExpiresIn, when set, is sent as refresh_token_expires_in
+	// with every refresh token (Google, when the person grants time-based
+	// access).
+	RefreshTokenExpiresIn int
 	// RotateRefreshTokens issues a new refresh token on every refresh and
 	// revokes the old one.
 	RotateRefreshTokens bool
@@ -206,6 +212,16 @@ type IdP struct {
 	// secret, as v2.9.0 does.
 	PARIgnoreBasicWithClientID bool
 
+	// Google acts as Google documents offline access. Discovery lists no
+	// offline_access scope and no end_session_endpoint. Authorize refuses
+	// offline_access with invalid_scope, as a third-party report has Google
+	// doing. A code earns a refresh token only for access_type=offline, and
+	// only when the person consents: at their first authorization for the
+	// project, or with consent in the prompt. A refresh answers without a new
+	// refresh token, and the token stays valid. Revoke drops the refresh
+	// tokens but not the consent; ForgetConsent drops the consent.
+	Google bool
+
 	keys      []*signingKey
 	current   *signingKey
 	foreign   *signingKey
@@ -214,6 +230,7 @@ type IdP struct {
 	refreshes map[string]*grant
 	access    map[string]*grant
 	pushed    map[string]*pushedRequest
+	consented map[string]bool
 
 	// Recorded traffic.
 	Authorizes       []Request
@@ -259,6 +276,7 @@ func New(t testing.TB, opts ...Option) *IdP {
 		refreshes:    map[string]*grant{},
 		access:       map[string]*grant{},
 		pushed:       map[string]*pushedRequest{},
+		consented:    map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	idp.server = httptest.NewTLSServer(mux)
@@ -316,6 +334,22 @@ func (idp *IdP) Revoke() {
 	idp.mu.Lock()
 	defer idp.mu.Unlock()
 	idp.refreshes = map[string]*grant{}
+}
+
+// IssuedRefreshTokens returns how many refresh tokens are live.
+func (idp *IdP) IssuedRefreshTokens() int {
+	idp.mu.Lock()
+	defer idp.mu.Unlock()
+	return len(idp.refreshes)
+}
+
+// ForgetConsent drops the user's consent for the project, as when the person
+// removes Silo's access in their Google Account, so Google's mode asks for
+// consent again at the next authorization.
+func (idp *IdP) ForgetConsent(login string) {
+	idp.mu.Lock()
+	defer idp.mu.Unlock()
+	delete(idp.consented, login)
 }
 
 // Set runs fn under the provider's lock, for changing knobs mid-test.
@@ -382,7 +416,7 @@ func (idp *IdP) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 		"userinfo_endpoint":                     idp.endpoint("userinfo"),
 		"jwks_uri":                              idp.endpoint("jwks"),
 		"end_session_endpoint":                  idp.endpoint("logout"),
-		"scopes_supported":                      []string{"openid", "profile", "email", "groups", "offline_access"},
+		"scopes_supported":                      idp.scopesSupported(),
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": algs,
@@ -395,11 +429,21 @@ func (idp *IdP) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	if idp.RequirePAR {
 		doc["require_pushed_authorization_requests"] = true
 	}
+	if idp.Google {
+		delete(doc, "end_session_endpoint")
+	}
 	if idp.MutateDiscovery != nil {
 		idp.MutateDiscovery(doc)
 	}
 	idp.mu.Unlock()
 	writeJSON(w, http.StatusOK, doc)
+}
+
+func (idp *IdP) scopesSupported() []string {
+	if idp.Google {
+		return []string{"openid", "email", "profile"}
+	}
+	return []string{"openid", "profile", "email", "groups", "offline_access"}
 }
 
 func (idp *IdP) handleJWKS(w http.ResponseWriter, r *http.Request) {
@@ -476,14 +520,26 @@ func (idp *IdP) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown test_user", http.StatusBadRequest)
 		return
 	}
+	var googleOffline bool
+	if idp.Google {
+		if slices.Contains(strings.Fields(query.Get("scope")), "offline_access") {
+			http.Error(w, "Error 400: invalid_scope", http.StatusBadRequest)
+			return
+		}
+		user := query.Get("test_user")
+		consents := !idp.consented[user] || slices.Contains(strings.Fields(query.Get("prompt")), "consent")
+		googleOffline = consents && query.Get("access_type") == "offline"
+		idp.consented[user] = true
+	}
 	code := randomString()
 	idp.codes[code] = &grant{
-		user:        query.Get("test_user"),
-		nonce:       query.Get("nonce"),
-		challenge:   query.Get("code_challenge"),
-		method:      query.Get("code_challenge_method"),
-		redirectURI: redirectURI,
-		scope:       query.Get("scope"),
+		user:          query.Get("test_user"),
+		nonce:         query.Get("nonce"),
+		challenge:     query.Get("code_challenge"),
+		method:        query.Get("code_challenge_method"),
+		redirectURI:   redirectURI,
+		scope:         query.Get("scope"),
+		googleOffline: googleOffline,
 	}
 	target, _ := url.Parse(redirectURI)
 	values := target.Query()
@@ -537,7 +593,7 @@ func (idp *IdP) handleToken(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "PKCE verification failed"})
 			return
 		}
-		idp.issueTokens(w, g, true, "")
+		idp.issueTokens(w, g, true, !idp.Google || g.googleOffline, "")
 	case "refresh_token":
 		g, ok := idp.refreshes[r.PostForm.Get("refresh_token")]
 		if !ok {
@@ -552,11 +608,11 @@ func (idp *IdP) handleToken(w http.ResponseWriter, r *http.Request) {
 			presented = r.PostForm.Get("refresh_token")
 		}
 		if idp.LoseRefreshResponse != 0 {
-			idp.issueTokens(httptest.NewRecorder(), g, !idp.OmitIDTokenOnRefresh, presented)
+			idp.issueTokens(httptest.NewRecorder(), g, !idp.OmitIDTokenOnRefresh, !idp.Google, presented)
 			idp.loseResponse(w)
 			return
 		}
-		idp.issueTokens(w, g, !idp.OmitIDTokenOnRefresh, presented)
+		idp.issueTokens(w, g, !idp.OmitIDTokenOnRefresh, !idp.Google, presented)
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported_grant_type"})
 	}
@@ -689,9 +745,10 @@ func (idp *IdP) clientAuthenticated(r *http.Request) bool {
 	return id == idp.ClientID && secret == idp.ClientSecret
 }
 
-// issueTokens answers a token request; the caller holds the lock. A
-// non-empty reuseRefresh is sent back instead of a new refresh token.
-func (idp *IdP) issueTokens(w http.ResponseWriter, g *grant, withIDToken bool, reuseRefresh string) {
+// issueTokens answers a token request; the caller holds the lock. Without
+// withRefresh the answer carries no refresh token. A non-empty reuseRefresh
+// is sent back instead of a new refresh token.
+func (idp *IdP) issueTokens(w http.ResponseWriter, g *grant, withIDToken, withRefresh bool, reuseRefresh string) {
 	user := idp.Users[g.user]
 	if user == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
@@ -717,7 +774,7 @@ func (idp *IdP) issueTokens(w http.ResponseWriter, g *grant, withIDToken bool, r
 		// A refreshed ID token carries no nonce, per OIDC Core 12.2.
 		g.nonce = ""
 	}
-	if !idp.OmitRefreshToken {
+	if withRefresh && !idp.OmitRefreshToken {
 		refresh := reuseRefresh
 		if refresh == "" {
 			g.refreshSerial++
@@ -727,6 +784,9 @@ func (idp *IdP) issueTokens(w http.ResponseWriter, g *grant, withIDToken bool, r
 		response["refresh_token"] = refresh
 		if idp.RefreshExpiresIn != 0 || idp.ZeroRefreshExpiresIn {
 			response["refresh_expires_in"] = idp.RefreshExpiresIn
+		}
+		if idp.RefreshTokenExpiresIn != 0 {
+			response["refresh_token_expires_in"] = idp.RefreshTokenExpiresIn
 		}
 	}
 	if !idp.OmitScope {
