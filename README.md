@@ -215,6 +215,8 @@ holds no working token while the grant remains:
 - after the plugin is reinstalled, an administrator links an account, or an
   account is linked by its email, for someone who had already granted the
   project;
+- after Silo's client ID changes to another client in the same project, since
+  only the client a token was issued to can redeem it;
 - after a token is refused or expires.
 
 The plugin asks for consent on every linking sign-in, which covers an account

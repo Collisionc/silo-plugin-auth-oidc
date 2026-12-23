@@ -376,8 +376,10 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil), nil
 	}
 	identity := map[string]any{}
+	var idClaims map[string]any
 	if stored.idToken != "" {
 		if claims, err := oidc.UnverifiedClaims(stored.idToken); err == nil {
+			idClaims = claims
 			for _, name := range identityClaims {
 				if value, ok := claims[name]; ok {
 					identity[name] = value
@@ -404,6 +406,17 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	if err != nil {
 		p.logger.Warn("account check skipped: configuration incomplete", "error", err)
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
+	}
+	if cfg.googleOffline() && idClaims != nil && !oidc.IssuedTo(idClaims, cfg.ClientID) {
+		// A Google sign-in without a refresh token leaves the stored state
+		// alone, so the token can outlive a change of client ID. Only the
+		// client it was issued to can redeem it (RFC 6749 section 6), and the
+		// refusal would read as an outage, which never ends the sessions, or
+		// as a revocation nobody made. The token is kept unpresented, so a
+		// mistaken client ID costs no one theirs.
+		p.logger.Warn("account check skipped: the stored refresh token was issued to another client ID, and only that client can redeem it; " +
+			"to check the account again, set Prompt under Provider connection to consent until everyone has signed in again")
+		return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
 	}
 	// Discovery and the signing keys load before the budget check. On a cold
 	// cache, after a restart or a settings change, a slow provider would

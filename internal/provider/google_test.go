@@ -486,6 +486,47 @@ func TestGoogleLostRefreshAnswerKeepsRevocations(t *testing.T) {
 	requireStatus(t, checkAccount(t, p, lost.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
 }
 
+// A sign-in without a refresh token leaves the stored one in place, so it can
+// outlive a change of client ID. Only the client a refresh token was issued to
+// can redeem it: presenting it as another would read as an outage, which never
+// ends the sessions, or as a revocation nobody made.
+func TestGoogleClientChangeStopsUsingTheOldToken(t *testing.T) {
+	idp := googleIdP(t)
+	oldClient := withLifetime(baseSettings(idp), "180d")
+	account := signIn(t, newGoogleProvider(t, idp, oldClient), idp, "alice").account
+	requireAccount(t, account)
+
+	// Another client in the same Google Cloud project: alice's consent covers
+	// it, so signing in again brings no refresh token.
+	oldID := idp.ClientID
+	idp.Set(func(idp *oidctest.IdP) { idp.ClientID = "silo-new" })
+	p := newGoogleProvider(t, idp, withLifetime(baseSettings(idp), "180d"))
+	if state := signIn(t, p, idp, "alice").account.GetRefreshState(); state != nil {
+		t.Fatalf("an ordinary sign-in after consent sent refresh_state %v", state.AsMap())
+	}
+	tokens := tokenCount(idp)
+	resp := checkAccount(t, p, account)
+	requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+	if tokenCount(idp) != tokens {
+		t.Error("the old client's refresh token was presented for the new client")
+	}
+
+	t.Run("a sign-in with consent makes the account checkable again", func(t *testing.T) {
+		cfg := withLifetime(baseSettings(idp), "180d")
+		cfg.connection["prompt"] = "consent"
+		p := newGoogleProvider(t, idp, cfg)
+		fresh := signIn(t, p, idp, "alice").account
+		requireAccount(t, fresh)
+		requireStatus(t, checkAccount(t, p, fresh), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	})
+	t.Run("putting the client ID back resumes the checks", func(t *testing.T) {
+		// The token was kept, so a mistaken client ID costs no one theirs.
+		idp.Set(func(idp *oidctest.IdP) { idp.ClientID = oldID })
+		requireStatus(t, checkAccount(t, newGoogleProvider(t, idp, oldClient), resp.GetAccount()),
+			pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	})
+}
+
 func TestGoogleConnectionTestWarnsAboutAbsoluteLifetime(t *testing.T) {
 	idp := googleIdP(t)
 	msg := stepsByID(runTest(t, googleProvider(idp), withMaxLifetime(withLifetime(baseSettings(idp), "180d"), "90d")))[stepScopes].GetMessage()

@@ -247,6 +247,11 @@ func decodeClaims(payload []byte) (map[string]any, error) {
 	return claims, nil
 }
 
+// IssuedTo reports whether an ID token's claims name clientID as an audience.
+func IssuedTo(claims map[string]any, clientID string) bool {
+	return audienceContains(claims["aud"], clientID)
+}
+
 func audienceContains(aud any, clientID string) bool {
 	switch value := aud.(type) {
 	case string:
