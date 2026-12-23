@@ -101,9 +101,9 @@ role, and manages sessions. The plugin holds no Silo account logic.
   setting. Providers refuse expired and revoked tokens with the same
   `invalid_grant` error, so without a lifetime a refusal only reports that
   the account cannot be checked. A refusal at or after the **Refresh token
-  absolute lifetime**, or after a refresh whose answer was lost, also counts
-  as expiry. A refused or expired token is dropped from Silo, so it is never
-  presented again.
+  absolute lifetime**, or after a refresh whose answer was lost (except with
+  Google, as above), also counts as expiry. A refused or expired token is
+  dropped from Silo, so it is never presented again.
 - Loads the provider's discovery document and signing keys before it decides
   whether enough time is left to redeem a refresh token, so a slow provider
   cannot make it spend a rotated token it has no time to hand back.
@@ -212,6 +212,7 @@ when the person has not yet granted the requested scopes to the project;
 holds no working token while the grant remains:
 
 - for people who signed in before offline access was on;
+- after a first sign-in that failed at Silo once the person had consented;
 - after the plugin is reinstalled, an administrator links an account, or an
   account is linked by its email, for someone who had already granted the
   project;
@@ -227,25 +228,40 @@ signed in again, then clear it. That takes at least Silo's session age limit
 ends.
 
 A sign-in that brings no refresh token keeps the one Silo holds. If Google has
-stopped accepting it, the account stays unchecked until a sign-in with
-consent. The same happens when Silo loses its record of a re-check's answer:
-it then counts the next refusal as unsupported, and the plugin drops the
-refused token.
+stopped accepting that one, it refuses the next re-check. Within **Refresh
+token lifetime** the refusal counts as a revocation, even for someone who has
+just signed in. The plugin drops the token either way, so the account then
+stays unchecked until a sign-in with consent.
+
+Silo counts a refusal as unsupported, not as a revocation, when the re-check
+before it did not finish, for example because Google's signing keys could not
+be loaded or the client secret was wrong, or when Silo lost its answer.
 
 **Lifetimes.** Enter `180d` as **Refresh token lifetime**: Google ends refresh
 tokens after six months without use, and with Google the plugin counts the
 lifetime from the last successful refresh, so a refusal within it counts as a
-revocation for as long as the account is re-checked. Leave **Refresh token
-absolute lifetime** blank, except for a project with user type External in
-Testing status that requests scopes beyond `openid`, `email` and `profile`
-(through **Scopes**, or `groups` when **Request groups scope** is on). Google
-ends those authorizations, and their refresh tokens, 7 days after consent, so
-enter `7d` there. Such a project also admits only its listed test users.
+revocation for as long as the account is re-checked. On a revocation Silo ends
+the person's sessions and deletes their API keys. With the lifetime blank, a
+refusal signs no one out unless Google reported a lifetime for the token; the
+sessions end at Silo's age limit instead.
+
+Leave **Refresh token absolute lifetime** blank, except for a project with user
+type External in Testing status that requests scopes beyond `openid`, `email`
+and `profile` (through **Scopes**, or `groups` when **Request groups scope** is
+on). Google ends those authorizations, and their refresh tokens, 7 days after
+consent, so enter `7d` there. Such a project also admits only its listed test
+users.
 
 **Token limits.** Google keeps at most 100 refresh tokens per Google Account
 and client ID, and has a larger limit per account across all clients; past
 either, it drops the oldest without warning. A token dropped within the
 lifetime reads as a revocation and signs the person out.
+
+**Workspace restrictions.** Google documents `admin_policy_enforced` as the
+error for a refresh token that stopped working because a Workspace
+administrator restricted a service Silo asks for. The plugin then answers that
+it cannot check the account, so its sessions end at Silo's age limit, and
+keeps the token in case the restriction is lifted.
 
 ## Dependency Model
 

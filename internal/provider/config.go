@@ -292,6 +292,10 @@ func (c Config) Problems() []string {
 // the stored refresh state alone when Google returns none. Every other
 // issuer keeps the scope method: a refresh token there without
 // offline_access granted may be bound to the browser session.
+//
+// It decides what a sign-in asks for and keeps. The rules for a token already
+// stored go by isGoogle: with the setting turned off, CheckAccount still
+// redeems it until the person's next sign-in.
 func (c Config) googleOffline() bool {
 	return c.RequestOfflineAccess && c.isGoogle()
 }

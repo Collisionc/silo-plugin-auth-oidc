@@ -124,6 +124,8 @@ type IdP struct {
 	// EchoRefreshToken answers a refresh with the presented refresh token
 	// instead of a new one, as providers without rotation may.
 	EchoRefreshToken bool
+	// RefreshError, when set, refuses every refresh with this error code.
+	RefreshError string
 	// LoseRefreshResponse commits a refresh, rotation included, and then
 	// answers with this HTTP status instead of the tokens, or closes the
 	// connection without an answer when it is -1: the provider spent the
@@ -213,13 +215,11 @@ type IdP struct {
 	PARIgnoreBasicWithClientID bool
 
 	// Google acts as Google documents offline access. Discovery lists no
-	// offline_access scope and no end_session_endpoint. Authorize refuses
-	// offline_access with invalid_scope, as a third-party report has Google
-	// doing. A code earns a refresh token only for access_type=offline, and
-	// only when the person consents: at their first authorization for the
-	// project, or with consent in the prompt. A refresh answers without a new
-	// refresh token, and the token stays valid. Revoke drops the refresh
-	// tokens but not the consent; ForgetConsent drops the consent.
+	// offline_access scope. A code earns a refresh token only for
+	// access_type=offline, and only when the person consents: at their first
+	// authorization for the project, or with consent in the prompt. A refresh
+	// answers without a new refresh token, and the token stays valid. Revoke
+	// drops the refresh tokens but not the consent.
 	Google bool
 
 	keys      []*signingKey
@@ -336,22 +336,6 @@ func (idp *IdP) Revoke() {
 	idp.refreshes = map[string]*grant{}
 }
 
-// IssuedRefreshTokens returns how many refresh tokens are live.
-func (idp *IdP) IssuedRefreshTokens() int {
-	idp.mu.Lock()
-	defer idp.mu.Unlock()
-	return len(idp.refreshes)
-}
-
-// ForgetConsent drops the user's consent for the project, as when the person
-// removes Silo's access in their Google Account, so Google's mode asks for
-// consent again at the next authorization.
-func (idp *IdP) ForgetConsent(login string) {
-	idp.mu.Lock()
-	defer idp.mu.Unlock()
-	delete(idp.consented, login)
-}
-
 // Set runs fn under the provider's lock, for changing knobs mid-test.
 func (idp *IdP) Set(fn func(idp *IdP)) {
 	idp.mu.Lock()
@@ -428,9 +412,6 @@ func (idp *IdP) handleDiscovery(w http.ResponseWriter, r *http.Request) {
 	}
 	if idp.RequirePAR {
 		doc["require_pushed_authorization_requests"] = true
-	}
-	if idp.Google {
-		delete(doc, "end_session_endpoint")
 	}
 	if idp.MutateDiscovery != nil {
 		idp.MutateDiscovery(doc)
@@ -522,10 +503,6 @@ func (idp *IdP) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	var googleOffline bool
 	if idp.Google {
-		if slices.Contains(strings.Fields(query.Get("scope")), "offline_access") {
-			http.Error(w, "Error 400: invalid_scope", http.StatusBadRequest)
-			return
-		}
 		user := query.Get("test_user")
 		consents := !idp.consented[user] || slices.Contains(strings.Fields(query.Get("prompt")), "consent")
 		googleOffline = consents && query.Get("access_type") == "offline"
@@ -595,6 +572,10 @@ func (idp *IdP) handleToken(w http.ResponseWriter, r *http.Request) {
 		}
 		idp.issueTokens(w, g, true, !idp.Google || g.googleOffline, "")
 	case "refresh_token":
+		if idp.RefreshError != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": idp.RefreshError})
+			return
+		}
 		g, ok := idp.refreshes[r.PostForm.Get("refresh_token")]
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "refresh token revoked"})

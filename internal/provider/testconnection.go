@@ -197,10 +197,11 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 			" Linking sign-ins always ask for it; for people who already use Google with Silo, set Prompt to consent until everyone has signed in again." +
 			" Google's refresh tokens stop working after six months without use, and Silo counts Refresh token lifetime from the last successful refresh."
 		if cfg.RefreshTokenLifetime > 0 {
-			scopeMessage += fmt.Sprintf(" Refresh token lifetime is %s, so a refusal within it counts as a revocation.",
-				strings.TrimSpace(cfg.lifetimeInputs[labelRefreshLifetime]))
+			scopeMessage += fmt.Sprintf(" Refresh token lifetime is %s, so a refusal within it counts as a revocation:"+
+				" Silo ends the person's sessions and deletes their API keys.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshLifetime]))
 		} else {
-			scopeMessage += " Refresh token lifetime is blank, so a refused token never signs anyone out; set it to 180d to detect revocations."
+			scopeMessage += " Refresh token lifetime is blank, so a refused token signs no one out unless Google reported a lifetime for it;" +
+				" set it to 180d to detect revocations."
 		}
 		if cfg.RefreshTokenMaxLifetime > 0 {
 			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s, and a refusal after it never signs anyone out."+

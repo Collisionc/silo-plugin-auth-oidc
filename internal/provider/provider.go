@@ -407,7 +407,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		p.logger.Warn("account check skipped: configuration incomplete", "error", err)
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
 	}
-	if cfg.googleOffline() && idClaims != nil && !oidc.IssuedTo(idClaims, cfg.ClientID) {
+	if cfg.isGoogle() && idClaims != nil && !oidc.IssuedTo(idClaims, cfg.ClientID) {
 		// A Google sign-in without a refresh token leaves the stored state
 		// alone, so the token can outlive a change of client ID. Only the
 		// client it was issued to can redeem it (RFC 6749 section 6), and the
@@ -453,6 +453,15 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 			// a lifetime setting entered afterwards.
 			return p.checkWithState(p.refreshRefused(cfg, stored, tokenErr), nil, stored.withoutRefresh())
 		}
+		if cfg.isGoogle() && tokenErr.Code == "admin_policy_enforced" {
+			// Google documents this error for a refresh token that stopped
+			// working because a Workspace administrator restricted a service
+			// Silo asks for. As an outage it would let the sessions slide
+			// for as long as the restriction stands. The token is kept in
+			// case the restriction is lifted.
+			p.logger.Warn("account check: a Google Workspace administrator's policy blocks the refresh; the account cannot be checked while it does", "error", err)
+			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
+		}
 		p.logger.Warn("account check: refresh failed", "error", err)
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
 	}
@@ -471,7 +480,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		state.refresh = token.RefreshToken
 		state.expiresAt = refreshExpiry(cfg, token, time.Now())
 	}
-	if cfg.googleOffline() {
+	if cfg.isGoogle() {
 		// Google ends refresh tokens after six months without use and
 		// documents no rotation (its only sample refresh response, shown for
 		// DPoP, has no refresh token). Counting Refresh token lifetime from
@@ -546,12 +555,12 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 func (p *Provider) refreshRefused(cfg Config, stored refreshFields, tokenErr *oidc.OAuthError) pluginv1.CheckAccountStatus {
 	now := time.Now()
 	switch {
-	case stored.uncertain && !cfg.googleOffline():
+	case stored.uncertain && !cfg.isGoogle():
 		// An earlier refresh may have spent this token at the provider. With
-		// Google's method this is taken not to happen: Google documents no
-		// rotation, so a lost answer is taken to leave the stored token
-		// valid. If Google did rotate, a refusal after a lost answer would
-		// sign the person out.
+		// Google this is taken not to happen: Google documents no rotation,
+		// so a lost answer is taken to leave the stored token valid. If
+		// Google did rotate, a refusal after a lost answer would sign the
+		// person out.
 		p.logger.Info("account check: provider refused a refresh token that an earlier, unanswered refresh may have spent; treating it as expired",
 			"detail", tokenErr.Description)
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
@@ -685,7 +694,7 @@ func refreshExpiry(cfg Config, token *oidc.TokenResponse, now time.Time) time.Ti
 	if at := token.RefreshExpiry(now); !at.IsZero() {
 		return at
 	}
-	if cfg.googleOffline() && token.RefreshTokenExpiresIn > 0 {
+	if cfg.isGoogle() && token.RefreshTokenExpiresIn > 0 {
 		return now.Add(time.Duration(token.RefreshTokenExpiresIn) * time.Second)
 	}
 	return time.Time{}

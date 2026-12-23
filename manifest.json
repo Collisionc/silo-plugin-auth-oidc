@@ -239,7 +239,7 @@
             "label": "Prompt",
             "control": "ADMIN_FORM_CONTROL_SELECT",
             "default_value": "",
-            "description": "Asks the provider to show its login or account picker every time. A prompt Silo sends when linking or switching accounts replaces it. With Google and Request offline access, choose Consent to get refresh tokens from people who already granted Silo's Google Cloud project; it is then also added to Silo's prompts. Linking sign-ins with Google ask for consent either way.",
+            "description": "Asks the provider to show its login or account picker every time. A prompt Silo sends when linking or switching accounts replaces it. With Google and Request offline access on, linking sign-ins always ask for consent. Choose Consent to get refresh tokens from everyone else who already granted Silo's Google Cloud project; it is then also added to Silo's prompts.",
             "options": [
               {
                 "value": "",
