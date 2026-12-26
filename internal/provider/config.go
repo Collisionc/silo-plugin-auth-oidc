@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -310,6 +311,59 @@ func (c Config) isGoogle() bool {
 func (c Config) ownsGrant(claims map[string]any) bool {
 	iss, _ := claims["iss"].(string)
 	return oidc.MatchIssuer(c.Issuer, iss, c.isGoogle()) && oidc.IssuedTo(claims, c.ClientID)
+}
+
+// grantMismatch says, for the log, why a stored grant is not used and what
+// brings the re-check back. It names settings, never a value from the token.
+func (c Config) grantMismatch(claims map[string]any) string {
+	iss, _ := claims["iss"].(string)
+	sub, _ := claims["sub"].(string)
+	again := "the person signs in again"
+	if c.isGoogle() && !slices.Contains(strings.Fields(c.Prompt), "consent") {
+		// An ordinary Google sign-in may bring no refresh token and then
+		// leaves the stored state in place.
+		again = "the person signs in again with consent (set Prompt to Always ask for consent (consent) until then)"
+	}
+	if !c.RequestOfflineAccess {
+		// A sign-in now stores a state without a refresh token.
+		again = "Request offline access is turned on and " + again
+	}
+	switch {
+	case iss == "" || sub == "":
+		return "the stored ID token is missing or unreadable, so the issuer and client of the stored refresh token are unknown;" +
+			" the account is checked again after " + again
+	case !oidc.MatchIssuer(c.Issuer, iss, c.isGoogle()):
+		message := "the stored refresh token comes from another issuer than the configured Issuer URL;" +
+			" the account is checked again after the setting is restored"
+		if c.keepsAccountKey(claims) {
+			return message + " or " + again
+		}
+		return message + "; a sign-in at the configured issuer gets another account key and leaves this one unchecked"
+	default:
+		return "the stored refresh token was issued to another client than the configured Client ID;" +
+			" the account is checked again after the setting is restored or " + again
+	}
+}
+
+// keepsAccountKey reports whether a sign-in at the configured issuer would
+// get the account key of the stored ID token. It does only when the key is
+// Entra's tid and oid and the configured issuer is the same tenant, written
+// in another form; a Microsoft issuer names its tenant in the path. In doubt
+// the answer is false, so the log never promises a sign-in that would get
+// another key.
+func (c Config) keepsAccountKey(claims map[string]any) bool {
+	before, err := externalSubject(c, claims)
+	if err != nil {
+		return false
+	}
+	moved := maps.Clone(claims)
+	moved["iss"] = c.Issuer
+	after, err := externalSubject(c, moved)
+	if err != nil || before != after {
+		return false
+	}
+	tid, _ := claims["tid"].(string)
+	return tid != "" && strings.Contains(c.Issuer, "/"+tid+"/")
 }
 
 // issuedByGoogle reports whether ID token claims name Google as the issuer,

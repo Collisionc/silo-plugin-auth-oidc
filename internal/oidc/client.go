@@ -128,6 +128,18 @@ var knownOAuthErrors = []string{
 	"invalid_authorization_details", "invalid_dpop_proof", "use_dpop_nonce",
 }
 
+// providerTokenErrors are token endpoint codes outside those documents that
+// providers define for the code or refresh grant, taken from their
+// documentation or source. They are fixed words, so they are as safe to report
+// as the standard ones, and they tell the operator what the provider objects
+// to: Google's account restrictions (admin_policy_enforced, org_internal),
+// Keycloak's refusal of offline tokens for the user or client (not_allowed),
+// Microsoft Entra ID's invalid_resource, and Auth0's mfa_required for a
+// refresh.
+var providerTokenErrors = []string{
+	"admin_policy_enforced", "org_internal", "not_allowed", "invalid_resource", "mfa_required",
+}
+
 // Settings configure a Client. Issuer is compared byte for byte with the
 // discovery document and the iss claim; it is never normalized.
 type Settings struct {
@@ -603,9 +615,6 @@ type AuthRequest struct {
 	Scopes        []string
 	Prompt        string
 	LoginHint     string
-	// RequestAuthTime asks for the person's most recent authentication time
-	// in the signed ID token. The caller checks it on code exchange.
-	RequestAuthTime bool
 	// AccessType is Google's access_type parameter; offline asks Google for
 	// a refresh token. Empty sends none.
 	AccessType string
@@ -632,9 +641,6 @@ func (r AuthRequest) values(clientID string) url.Values {
 	}
 	if r.AccessType != "" {
 		values.Set("access_type", r.AccessType)
-	}
-	if r.RequestAuthTime {
-		values.Set("claims", `{"id_token":{"auth_time":{"essential":true}}}`)
 	}
 	return values
 }
@@ -819,7 +825,7 @@ func (c *Client) token(ctx context.Context, form url.Values) (*TokenResponse, er
 		if code == "" && statusCode == http.StatusUnauthorized {
 			code = "invalid_client"
 		}
-		if !slices.Contains(knownOAuthErrors, code) && code != "admin_policy_enforced" && code != "org_internal" {
+		if !slices.Contains(knownOAuthErrors, code) && !slices.Contains(providerTokenErrors, code) {
 			code = "unknown_error"
 		}
 		return nil, &OAuthError{

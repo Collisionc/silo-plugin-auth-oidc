@@ -134,6 +134,9 @@ type IdP struct {
 	LoseRefreshResponse int
 	// OmitIDTokenOnRefresh leaves id_token out of refresh answers.
 	OmitIDTokenOnRefresh bool
+	// EmptyRefreshAnswer answers a refresh with HTTP 200 and an empty JSON
+	// object: no tokens and no error.
+	EmptyRefreshAnswer bool
 	// MutateIDToken edits ID token claims just before signing.
 	MutateIDToken func(claims map[string]any)
 	// MutateDiscovery edits the discovery document before it is served.
@@ -591,6 +594,10 @@ func (idp *IdP) handleToken(w http.ResponseWriter, r *http.Request) {
 		g, ok := idp.refreshes[r.PostForm.Get("refresh_token")]
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "refresh token revoked"})
+			return
+		}
+		if idp.EmptyRefreshAnswer {
+			writeJSON(w, http.StatusOK, map[string]string{})
 			return
 		}
 		if idp.RotateRefreshTokens {

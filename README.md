@@ -86,24 +86,35 @@ role, and manages sessions. The plugin holds no Silo account logic.
   plugin sends that instead of the scope and keeps the refresh token Google
   returns. Google documents a refresh token only at the first code exchange,
   so an ordinary repeat sign-in without one leaves the stored refresh token
-  in place (while a sign-in that asked for consent replaces it). The plugin
-  requests `consent` on linking sign-ins and whenever **Prompt** is set to
-  `consent`. Google ends refresh tokens after six months
-  without use and documents no rotation, so there **Refresh token lifetime**
-  counts from the last successful refresh. A refresh whose answer the plugin
-  lost leaves revocations detectable, on the premise that Google does not
-  rotate; if it did, a refusal after a lost answer would sign the person
-  out. See [Google](#google).
+  in place (while a sign-in that asked for consent replaces it). With offline
+  access on, the plugin requests `consent` on linking sign-ins and whenever
+  **Prompt** is set to `consent`. Google may end a refresh token that goes
+  unused for six months and documents no rotation, so there **Refresh token
+  lifetime** counts from the last successful refresh. A refresh whose answer
+  the plugin lost leaves revocations detectable, on the premise that Google
+  does not rotate; if it did, a refusal after a lost answer would sign the
+  person out. See [Google](#google).
 - Accepts Google ID tokens whose `iss` is `accounts.google.com`, a form
   Google documents for its own tokens ("Always `https://accounts.google.com`
   or `accounts.google.com`"), and keys the account by
   `https://accounts.google.com` either way. Every other issuer must match
   exactly.
 - Checks the stored ID token's issuer, audience, and authorized party before
-  redeeming a refresh token or sending `id_token_hint` on sign-out, so
-  changing the issuer or client ID leaves the stored token unused (and
-  restoring the original settings lets Silo re-check the account if it is
-  still valid).
+  redeeming a refresh token or sending `id_token_hint` on sign-out, for every
+  provider. After the issuer URL or client ID changes, the stored token is
+  left unused and the plugin answers, without contacting the provider, that
+  it cannot check the account. That also happens when the value is mistyped
+  or the issuer is written in another form, and Silo keeps the answer for its
+  re-check interval (12 hours by default) after the setting is corrected,
+  applying its absolute session age meanwhile. Restoring the original
+  setting lets Silo re-check the account again if the token is still valid.
+  If the change stays, re-checks resume only after a sign-in that gets the
+  same account key and a new refresh token (with Google, a sign-in that asks
+  for consent; see [Google](#google)). A sign-in at another issuer gets
+  another account key, except with Entra's `tid` and `oid` in the same
+  tenant, and so does a sign-in under a new client ID at a provider that
+  gives each client its own `sub`. The identity under the old key then stays
+  unchecked, and its sessions end at Silo's age limit.
 - Treats a refused refresh token as a revocation only while the token is
   known to be inside its lifetime, from the provider's `refresh_expires_in`
   (with Google's issuer, Google's `refresh_token_expires_in`), the
@@ -113,7 +124,8 @@ role, and manages sessions. The plugin holds no Silo account logic.
   the account cannot be checked. A refusal at or after the **Refresh token
   absolute lifetime**, or after a refresh whose answer was lost (except with
   Google, as above), also counts as expiry. A refused or expired token is
-  dropped from Silo, so it is never presented again.
+  dropped from Silo, so it is never presented again; a token Google refuses
+  because of an account restriction is kept (see [Google](#google)).
 - Loads the provider's discovery document and signing keys before it decides
   whether enough time is left to redeem a refresh token, so a slow provider
   cannot make it spend a rotated token it has no time to hand back.
@@ -136,7 +148,8 @@ certificate authority, paste the CA certificate into **Custom CA certificate**.
    under **Access rules**.
 5. To let Silo re-check accounts at the provider, turn on **Request offline
    access**. Silo keeps the refresh token only when the provider grants
-   `offline_access`. Some providers (Keycloak, Kanidm) also issue refresh
+   `offline_access` (with Google's issuer: whenever Google returns one for
+   `access_type=offline`). Some providers (Keycloak, Kanidm) also issue refresh
    tokens without it, but those end with the browser session, and the
    provider's refusal would sign the person out of Silo. Turning offline
    access off stops storing new refresh tokens, though Silo still re-checks
@@ -156,11 +169,16 @@ certificate authority, paste the CA certificate into **Custom CA certificate**.
    renewed; if several limits apply, enter the shortest. A value longer than
    the real one signs people out when their tokens merely expire. Left blank
    or set to `0`, a refusal counts as a revocation only if the provider
-   reports the token's lifetime; otherwise it signs no one out, and the
-   plugin logs a warning naming this setting. If the provider also caps refresh
-   tokens at a fixed age from sign-in (Zitadel's **Refresh Token Expiration**),
-   enter that cap as **Refresh token absolute lifetime**, or active people are
-   signed out when it ends.
+   reports the token's lifetime; otherwise the plugin answers that it cannot
+   check the account and, unless an absolute lifetime or a lost earlier
+   answer explains the refusal (Google has more cases; see
+   [Google](#google)), logs a warning naming this setting. Silo then
+   ends each of the person's sessions at its age limit, counted from the
+   sign-in that opened it, so a session already older than that ends at its
+   next refresh. If the provider also caps refresh tokens at a fixed age from
+   sign-in (Zitadel's **Refresh Token Expiration**), enter that cap as
+   **Refresh token absolute lifetime**, or active people are signed out when
+   it ends.
 7. If you turn on **Sign out at the provider**, register Silo's sign-in page
    as a post-logout redirect URI at the provider. Keycloak and Zitadel refuse
    the sign-out otherwise.
@@ -180,7 +198,7 @@ certificate authority, paste the CA certificate into **Custom CA certificate**.
 | | `request_offline_access` | off | Adds `offline_access`. Re-checks need it granted. With Google's issuer it sends `access_type=offline` instead. |
 | | `refresh_token_lifetime` | blank (unknown) | The provider's per-token refresh-token lifetime: whole days (`30d`, at most `9999d`), or hours and minutes (`12h`, `90m`, `1h30m`). Needed unless the provider reports it. Blank or `0` means unknown. |
 | | `refresh_token_max_lifetime` | blank (none) | The provider's absolute refresh-token cap counted from sign-in, in the same format. A refusal at or after it counts as expiry. Blank or `0` means none. |
-| | `prompt` | Provider default | `login`, `select_account`, or `consent`. A prompt Silo sends (`login` when linking, `select_account` to switch accounts) replaces it. |
+| | `prompt` | Provider default | `login`, `select_account`, or `consent`. A prompt Silo sends (`login` when linking, `select_account` to switch accounts) replaces it. With Google's issuer `login` is sent as `select_account` and, with `request_offline_access` on, a configured `consent` is kept; see [Google](#google). |
 | | `provider_logout` | off | End the provider session on web sign-out. Register Silo's sign-in page as a post-logout redirect URI. |
 | | `ca_pem` | | Extra trusted CA certificates. |
 | | `allow_hs256` | off | Accept HS256 ID tokens. |
@@ -207,46 +225,60 @@ Silo accounts from the provider.
 
 ### Google
 
-**Who can sign in.** Google sends no groups claim, so a rule on group names
-admits no one. Without group rules, everyone the Google Cloud project admits
-can sign in. With user type External that is anyone with a Google Account;
-Testing status limits it to the listed test users only if Silo asks for more
-than `openid`, `email` and `profile`. Silo creates an account for each new
-person unless **Create accounts on first sign-in**, which is on by default, is
-off for this provider. In a project of a Google Cloud organization, user type
-Internal admits only that organization's members. Personal admits only the
-Google Account that created the application, and cannot be changed to another
-type later.
+**Who can sign in.** Without group rules, everyone the Google Cloud project
+admits can sign in. With user type External that is anyone with a Google
+Account; Testing status limits it to the listed test users only if Silo asks
+for more than `openid`, `email` and `profile`. Silo creates an account for
+each new person unless **Create accounts on first sign-in**, which is on by
+default, is off for this provider. In a project of a Google Cloud
+organization, user type Internal admits only that organization's members.
+Personal admits only the Google Account that created the application, and
+cannot be changed to another type later.
 
-**Setup.** Leave **Request the groups scope** off: Google refuses every
-sign-in that asks for the `groups` scope. Google offers no PAR and no logout
-endpoint. Give Silo a Google Cloud project of its own, not only a client ID of
-its own: Google keeps consent per project, and revoking any app's access in a
-project ends the refresh tokens of every client in it, which the plugin reads
-as a revocation.
+Google sends no `groups` claim, so with the default groups claim an **Allowed
+groups** rule refuses everyone, and an **Admin groups** rule makes everyone a
+regular user. To admit only the accounts of one Google Workspace or Cloud
+organization, set **Groups claim** to `hd` and enter its domain, such as
+`example.com`, under **Allowed groups**. Enter each domain on its own line;
+subdomains and wildcards do not match. Google sends
+[`hd`](https://developers.google.com/identity/openid-connect/openid-connect#an-id-tokens-payload)
+only for accounts that belong to an organization, and names it as the claim
+to check when access is limited to a domain.
 
-**Linking and `login`.** Google [cannot force a new Google Account login](https://developers.google.com/identity/siwg/security-bundle#authentication_time).
-To support account linking or **Prompt** set to `login`, publish and verify
-the Google app and turn on **Session age claims** in its Google security
-settings. The plugin asks for account selection and a signed `auth_time`
-claim, and refuses the sign-in unless the person signed in to Google after
-starting the flow in Silo. If they are already signed in to Google in that
-browser, they need to sign out of Google first or use a browser window that
-is signed out of Google. Ordinary sign-in and **Switch account** work without
-**Session age claims**.
+Leave Silo's **Match existing accounts by email** off unless the project
+admits only your own organization. Google marks an address as verified when
+the Google Account is created, and for an address that is neither
+`@gmail.com` nor an organization's address it
+[does not vouch](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)
+for who holds the mailbox today.
+
+**Setup.** Leave **Request the groups scope** off: Google has no `groups`
+scope and is reported to refuse a sign-in that asks for it. Google offers no
+PAR and no logout endpoint. Give Silo a Google Cloud project of its own, not
+only a client ID of its own: Google keeps consent per project, and revoking
+any app's access in a project ends the refresh tokens of every client in it,
+which the plugin reads as a revocation.
+
+**Linking and `login`.** Google
+[cannot be asked to make a signed-in person log in again](https://developers.google.com/identity/siwg/security-bundle#authentication_time),
+and it documents only the prompts `none`, `consent` and `select_account`. For
+account linking, and when **Prompt** is set to `login`, the plugin asks Google
+for its account picker (`select_account`) instead. The person picks the
+Google Account, and Google may then reuse its session in that browser without
+asking for the password again.
 
 **Offline access.** Turn on **Request offline access** to send
 `access_type=offline` (instead of `offline_access`, which Google does not
-list and refuses). Leave **Prompt** on Provider default for ordinary
-sign-ins so Google asks for consent only when needed; if a repeat sign-in
-returns no refresh token, Silo keeps the stored one. With offline access on,
-linking always asks for consent because a previous link may have been removed
-while Google still remembers the permission.
+list and is reported to refuse). Leave **Prompt** on Provider default for
+ordinary sign-ins so Google asks for consent only when needed; if a repeat
+sign-in returns no refresh token, Silo keeps the stored one. With offline
+access on, linking always asks for consent because a previous link may have
+been removed while Google still remembers the permission.
 
-Google can remember consent even when Silo has no working refresh token —
-for example, after turning on offline access, reinstalling the plugin,
-changing client IDs, linking an account as an admin, completing consent on a
-sign-in that failed before finishing, or after a token expires or is refused.
+Google can remember consent even when Silo has no working refresh token, for
+example after turning on offline access, reinstalling the plugin, changing
+client IDs, linking an account as an admin, completing consent on a sign-in
+that failed before finishing, or after a token expires or is refused.
 When starting sign-in, the plugin cannot tell whether Silo holds a working
 token for the person. Because an ordinary repeat sign-in keeps any stored
 token, an old token that Google has stopped accepting will fail its next
@@ -263,17 +295,19 @@ Silo counts a refusal as unsupported, not as a revocation, when it lost the
 answer to the re-check before it, for example because the plugin stopped
 during that check.
 
-**Lifetimes.** Enter `180d` as **Refresh token lifetime**: Google ends refresh
-tokens after six months without use, and with Google the plugin counts the
-lifetime from the last successful refresh, so a refusal within it counts as a
-revocation for as long as the account is re-checked. On a revocation Silo ends
-the person's sessions and deletes their API keys. With the lifetime blank, a
-refusal counts as a revocation only if Google reported a lifetime for the
-token. Otherwise each session ends at Silo's age limit, counted from the
-sign-in that opened it, so a session already older than that ends at its next
-refresh. An account without password sign-in also loses its API keys and
-Audiobookshelf sessions once that long has passed since its last Google
-sign-in or successful re-check.
+**Lifetimes.** Enter `180d` as **Refresh token lifetime**: Google may end a
+refresh token that goes unused for six months, and with Google the plugin
+counts the lifetime from the last successful refresh, so a refusal within it
+counts as a revocation for as long as the account is re-checked. Do not enter
+more: the refusal of a token that Google ended for lack of use would then
+count as a revocation too. On a revocation Silo ends the person's sessions
+and deletes their API keys. With the lifetime blank, a refusal counts as a
+revocation only if Google reported a lifetime for the token. Otherwise each
+session ends at Silo's age limit, counted from the sign-in that opened it, so
+a session already older than that ends at its next refresh. An account
+without password sign-in also loses its API keys and Audiobookshelf sessions
+once that long has passed since its last Google sign-in or successful
+re-check.
 
 Leave **Refresh token absolute lifetime** blank unless the project has user
 type External, is in Testing status, and requests scopes beyond `openid`,
@@ -282,19 +316,29 @@ set it to `7d` because
 [Google expires those refresh tokens seven days after consent](https://support.google.com/cloud/answer/15549945?hl=en).
 The plugin records this cap on each Google token when saving or re-checking
 it, so a marked token stays protected even after the setting is cleared.
-Even so, after publishing the project or reducing its scopes, keep the cap
-set until Silo has replaced or dropped all affected tokens, since an older
-token may not have been re-checked while the cap was set.
+
+The cap has a cost. While it is set, a refusal more than seven days after a
+person's last consent counts as expiry, so a revocation after that goes
+unnoticed until Silo's age limit. After publishing the project or reducing
+its scopes, keep the cap for one more day (or for Silo's re-check interval
+plus an hour, if that is longer), so that every account Silo is re-checking
+has its token marked, and then clear it. Silo does not show which tokens are
+marked. A token saved before the cap was
+entered stays unmarked if Silo does not re-check its account while the cap
+is set, as with an account that has no session and no API key. If Google has
+ended that token when the person signs in again, its refusal within
+**Refresh token lifetime** reads as a revocation and ends the new session
+once.
 
 **Token limits.** Google keeps at most 100 refresh tokens per Google Account
-and client ID, and has a larger limit per account across all clients; past
-either, it drops the oldest without warning. A token dropped within the
-lifetime reads as a revocation and signs the person out.
+and client ID, and past that it drops the oldest without warning. It also
+has a larger limit per account across all clients. A token dropped within
+the lifetime reads as a revocation and signs the person out.
 
 **Restrictions.** Google can refuse a refresh because a Workspace
 administrator restricted a service Silo asks for (`admin_policy_enforced`),
 because the Google Cloud project is limited to one organization
-(`org_internal`) or, by one public report, because the account is restricted
+(`org_internal`) or, by public reports, because the account is restricted
 (`access_denied`). The plugin then answers that it cannot check the account,
 so its sessions end at Silo's age limit, and keeps the token in case the
 restriction is lifted. If Google has revoked the token by then, the next

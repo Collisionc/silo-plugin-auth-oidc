@@ -29,7 +29,6 @@ const (
 	stateNonce        = "nonce"
 	stateRedirectURI  = "redirect_uri"
 	stateState        = "state"
-	stateAuthSince    = "auth_since"
 	stateConsent      = "google_consent"
 
 	refreshToken     = "refresh_token"
@@ -60,7 +59,7 @@ const (
 // googleRestrictions are the errors with which Google refuses a refresh while
 // the account may not use Silo's client. Its token endpoint documents the
 // first two: a Workspace administrator's policy, and a Google Cloud project
-// limited to one organization. The third is from a public report of a refresh
+// limited to one organization. The third is from public reports of a refresh
 // refused with "Account restricted".
 var googleRestrictions = []string{"admin_policy_enforced", "org_internal", "access_denied"}
 
@@ -208,9 +207,6 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 		stateRedirectURI:  req.GetRedirectUri(),
 		stateState:        req.GetState(),
 	}
-	if request.RequestAuthTime {
-		state[stateAuthSince] = time.Now().Unix()
-	}
 	if cfg.googleOffline() && slices.Contains(strings.Fields(request.Prompt), "consent") {
 		state[stateConsent] = true
 	}
@@ -232,30 +228,30 @@ func (c Config) authRequest(prompt string, linking bool) (oidc.AuthRequest, erro
 		request.AccessType = "offline"
 	}
 	var err error
-	request.Prompt, request.RequestAuthTime, err = c.googlePrompt(prompt, linking)
+	request.Prompt, err = c.googlePrompt(prompt, linking)
 	return request, err
 }
 
-// googlePrompt builds Google's prompt parameter and reports whether the
-// sign-in requires a fresh auth_time. Google supports account selection but
-// cannot force reauthentication, so linking and an effective login prompt
-// require a signed auth_time proving a new sign-in during this request;
-// consent alone cannot prove it.
+// googlePrompt builds Google's prompt parameter. Google documents the values
+// none, consent and select_account, and cannot be asked to make a signed-in
+// person log in again. A linking sign-in and the login prompt therefore ask
+// for Google's account picker, the nearest thing Google offers, so the
+// person picks the account instead of Google reusing its session silently.
+// https://developers.google.com/identity/openid-connect/openid-connect
 // https://developers.google.com/identity/siwg/security-bundle
-func (c Config) googlePrompt(prompt string, linking bool) (string, bool, error) {
+func (c Config) googlePrompt(prompt string, linking bool) (string, error) {
 	values := strings.Fields(prompt)
 	if slices.Contains(values, "none") {
 		if linking {
-			return "", false, errors.New("linking a Google account requires an interactive sign-in")
+			return "", errors.New("linking a Google account requires an interactive sign-in")
 		}
-		return "none", false, nil
+		return "none", nil
 	}
 	if slices.Contains(values, "create") {
-		return "", false, errors.New("Google does not support the create prompt")
+		return "", errors.New("the create prompt is not supported by Google")
 	}
-	fresh := linking || slices.Contains(values, "login")
 	var prompts []string
-	if fresh || slices.Contains(values, "select_account") {
+	if linking || slices.Contains(values, "login") || slices.Contains(values, "select_account") {
 		prompts = append(prompts, "select_account")
 	}
 	// Let Google ask for missing grants on ordinary sign-ins. A link has
@@ -263,7 +259,7 @@ func (c Config) googlePrompt(prompt string, linking bool) (string, bool, error) 
 	if slices.Contains(values, "consent") || (c.googleOffline() && (linking || slices.Contains(strings.Fields(c.Prompt), "consent"))) {
 		prompts = append(prompts, "consent")
 	}
-	return strings.Join(prompts, " "), fresh, nil
+	return strings.Join(prompts, " "), nil
 }
 
 // usePAR decides whether a sign-in pushes its authorization request. It
@@ -332,9 +328,7 @@ func (p *Provider) ExchangeCode(ctx context.Context, req *pluginv1.ExchangeCodeR
 	if err != nil {
 		return p.denyFor("code exchange", err), nil
 	}
-	idClaims, err := client.VerifyIDToken(ctx, token.IDToken, oidc.Expectations{
-		Nonce: nonce, CheckNonce: true, AuthenticatedSince: unixField(stateFields[stateAuthSince]),
-	})
+	idClaims, err := client.VerifyIDToken(ctx, token.IDToken, oidc.Expectations{Nonce: nonce, CheckNonce: true})
 	if err != nil {
 		return p.denyFor("id_token", err), nil
 	}
@@ -354,7 +348,7 @@ func (p *Provider) ExchangeCode(ctx context.Context, req *pluginv1.ExchangeCodeR
 		// On an ordinary repeat sign-in Google may omit an existing token.
 		// Preserve it. After explicit re-consent, replace the old grant even
 		// if the new grant lacks a refresh token.
-		p.logger.Debug("sign-in: Google returned no refresh token; the stored refresh state is kept")
+		p.logger.Debug("sign-in: Google returned no refresh token; whatever refresh state Silo holds for the account is left as it is")
 		return account, nil
 	}
 	state := refreshFields{idToken: token.IDToken, sub: sub}
@@ -412,7 +406,12 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	if stored.sub == "" {
 		stored.sub = sub
 	}
-	if stored.sub == "" || (sub != "" && sub != stored.sub) {
+	if stored.sub == "" {
+		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil), nil
+	}
+	if sub != "" && sub != stored.sub {
+		p.logger.Warn("account check skipped: the stored refresh state and its stored ID token name different subjects;" +
+			" the account is checked again after a sign-in that brings a new refresh token")
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil), nil
 	}
 	// An expired refresh token would be refused with invalid_grant, which
@@ -433,7 +432,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	// discovery so an outage at the new provider cannot keep old sessions
 	// sliding. A nil state keeps a rotating provider's outcome unknown.
 	if sub == "" || !cfg.ownsGrant(idClaims) {
-		p.logger.Warn("account check skipped: the stored refresh token does not match the configured issuer and client ID")
+		p.logger.Warn("account check skipped: " + cfg.grantMismatch(idClaims))
 		if cfg.issuedByGoogle(idClaims) {
 			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
 		}
@@ -444,9 +443,16 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	// Discovery and the signing keys load before the budget check. On a cold
 	// cache, after a restart or a settings change, a slow provider would
 	// otherwise use up the budget before the refresh grant, and a rotated
-	// token would be spent with too little time left to hand it back. The load
-	// itself stops early enough for the answer to reach the host.
-	loadCtx, cancelLoad := withResponseReserve(ctx)
+	// token would be spent with too little time left to hand it back. With
+	// Google the load itself stops early enough for the answer, which hands
+	// the state back, to reach the host; a load cut short there caches
+	// nothing and starts again at the next check. Another provider's answer
+	// to a failed load carries no state, so there the load may use the whole
+	// deadline, and what it fetched stays cached for the next check.
+	loadCtx, cancelLoad := ctx, context.CancelFunc(func() {})
+	if cfg.isGoogle() {
+		loadCtx, cancelLoad = withResponseReserve(ctx)
+	}
 	err = client.Prepare(loadCtx)
 	cancelLoad()
 	if err != nil {
@@ -510,12 +516,14 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		state.refresh = token.RefreshToken
 		state.expiresAt = refreshExpiry(cfg, token, time.Now())
 	}
-	if cfg.isGoogle() {
-		// Google ends refresh tokens after six months without use and does
-		// not rotate them: its reference says that a refresh token comes only
-		// with the initial code exchange. Counting Refresh token lifetime from
-		// the last successful refresh keeps a refusal inside it a revocation
-		// for as long as the account is re-checked.
+	if cfg.isGoogle() && token.AccessToken != "" {
+		// Google may end a refresh token after six months without use and
+		// does not rotate them: its reference says that a refresh token comes
+		// only with the initial code exchange. Counting Refresh token lifetime
+		// from the last successful refresh keeps a refusal inside it a
+		// revocation for as long as the account is re-checked. An answer
+		// without an access token is no successful refresh, whatever its
+		// status, so it neither restarts that clock nor clears the cap.
 		state.issuedAt = requested
 		if !state.capAt.IsZero() && !requested.Before(state.capAt) {
 			// A successful refresh past the old cap proves this grant
@@ -601,7 +609,7 @@ func (p *Provider) refreshRefused(cfg Config, stored refreshFields) pluginv1.Che
 		// person out.
 		p.logger.Info("account check: provider refused a refresh token that an earlier, unanswered refresh may have spent; treating it as expired")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
-	case !stored.capAt.IsZero() && !now.Add(refreshExpiryMargin).Before(stored.capAt):
+	case cfg.isGoogle() && !stored.capAt.IsZero() && !now.Add(refreshExpiryMargin).Before(stored.capAt):
 		p.logger.Info("account check: Google refused a refresh token past its recorded absolute lifetime; treating it as expired")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	case cfg.RefreshTokenMaxLifetime > 0 && !stored.grantedAt.IsZero() &&
@@ -751,11 +759,18 @@ func refreshExpiry(cfg Config, token *oidc.TokenResponse, now time.Time) time.Ti
 	if at := token.RefreshExpiry(now); !at.IsZero() {
 		return at
 	}
-	if cfg.isGoogle() && token.RefreshTokenExpiresIn > 0 {
-		return now.Add(time.Duration(token.RefreshTokenExpiresIn) * time.Second)
+	if seconds := int64(token.RefreshTokenExpiresIn); cfg.isGoogle() && seconds > 0 && seconds <= int64(googleMaxExpiryHint/time.Second) {
+		return now.Add(time.Duration(seconds) * time.Second)
 	}
 	return time.Time{}
 }
+
+// googleMaxExpiryHint is the longest refresh_token_expires_in read as a
+// lifetime. Google sends the field for tokens with a fixed end, 180 days at
+// most in its documentation. A larger value counts as no hint; from 292 years
+// on, the conversion to a duration would wrap and could store an expiry in
+// the past.
+const googleMaxExpiryHint = 10 * 365 * 24 * time.Hour
 
 // keepRefreshToken reports whether a sign-in's refresh token may be used for
 // re-checks: only when offline access was requested and not refused. Without

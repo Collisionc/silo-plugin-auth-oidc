@@ -653,3 +653,15 @@ func TestIdPRequestURILifetime(t *testing.T) {
 	}
 	requireAccount(t, signIn(t, newProvider(t, baseSettings(required)), required, "alice").account)
 }
+
+// The words that some providers add at the token endpoint are not taken from
+// a PAR answer, where no provider is known to send them.
+func TestPARDoesNotReportTokenEndpointWords(t *testing.T) {
+	idp := parIdP(t)
+	idp.Set(func(idp *oidctest.IdP) { idp.PARStatus, idp.PARError = 400, "not_allowed" })
+	_, err := initAuthorize(t, context.Background(), newProvider(t, baseSettings(idp)), "host-state")
+	requireCode(t, err, codes.FailedPrecondition, "400 unknown_error", labelPAR)
+	if strings.Contains(err.Error(), "not_allowed") {
+		t.Errorf("the error repeats a word outside the PAR list: %q", err.Error())
+	}
+}

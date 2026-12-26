@@ -19,6 +19,7 @@ This plugin decides who may sign in to Silo. Keep these invariants, and add a te
 - With pushed authorization requests (PAR), the pushed request carries the same PKCE S256 challenge, nonce, and state, and the browser URL carries only `client_id` and `request_uri`.
 - A failed push fails the sign-in start. The plugin never retries it as a browser-URL request, and the push never follows a redirect.
 - Userinfo never overrides `iss`, `sub`, `tid`, `oid`, or other token claims, and its `sub` must match the ID token.
+- A stored refresh token is redeemed, and a stored ID token sent as a logout hint, only when that ID token names the configured issuer and client ID (`iss`, `aud`, `azp`).
 - No option skips TLS verification. The plugin dials only the configured issuer's endpoints and never fetches a user-supplied URL such as `picture`.
 - A denial leaves `external_subject` empty. Messages, denial details, and logs never contain secrets or tokens.
 - The plugin holds no Silo account logic; it returns facts and the group-rule verdicts.

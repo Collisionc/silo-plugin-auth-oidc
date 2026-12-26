@@ -378,7 +378,12 @@ func TestCheckAccountRequiringGroupsWithoutFreshGroups(t *testing.T) {
 }
 
 func TestCheckAccountGroupSourceIsTheConfiguredIssuer(t *testing.T) {
-	// A refresh without an ID token gets fresh groups only from userinfo.
+	// A refresh without an ID token gets fresh groups only from userinfo, and
+	// their source names the configured issuer. Before stored grants were
+	// bound to their issuer, this test also ran with a stored ID token from
+	// an issuer the settings no longer name and expected ACTIVE. Such a grant
+	// is no longer redeemed at all: see
+	// TestCheckAccountDoesNotUseAnotherIssuersGrantForGroups.
 	idp := newIdP(t)
 	idp.AddUser("dave", &oidctest.User{Subject: "dave-sub", UserinfoClaims: map[string]any{"groups": []any{"silo-users"}}})
 	idp.Set(func(idp *oidctest.IdP) { idp.OmitIDTokenOnRefresh = true })
@@ -517,5 +522,29 @@ func TestCheckAccountNeverLeaksSecretsInState(t *testing.T) {
 	requireStateKeys(t, resp.GetAccount().GetRefreshState(), refreshToken, refreshIssuedAt, refreshGrantedAt, refreshIDToken, refreshSubject)
 	if strings.Contains(resp.GetAccount().GetRefreshState().String(), idp.ClientSecret) {
 		t.Error("refresh_state contains the client secret")
+	}
+}
+
+// The Entra account key is tid plus oid. When a refresh brings no ID token,
+// the key is rebuilt from the stored one, and the check stays ACTIVE under the
+// same external subject.
+func TestEntraAccountKeyOnACheckWithoutIDToken(t *testing.T) {
+	idp := newIdP(t)
+	idp.Set(func(idp *oidctest.IdP) {
+		idp.MutateIDToken = func(c map[string]any) { c["tid"] = "tenant-1"; c["oid"] = "object-1" }
+		idp.OmitIDTokenOnRefresh = true
+	})
+	cfg := baseSettings(idp)
+	cfg.claims = map[string]any{"subject": SubjectEntra}
+	p := newProvider(t, cfg)
+	account := signIn(t, p, idp, "alice").account
+	requireAccount(t, account)
+	if account.GetExternalSubject() != "tenant-1|object-1" {
+		t.Fatalf("external subject at sign-in = %q, want tenant-1|object-1", account.GetExternalSubject())
+	}
+	resp := checkAccount(t, p, account)
+	requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	if got := resp.GetAccount().GetExternalSubject(); got != "tenant-1|object-1" {
+		t.Errorf("external subject after a refresh without an ID token = %q, want tenant-1|object-1", got)
 	}
 }
