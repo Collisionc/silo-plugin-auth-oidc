@@ -272,7 +272,8 @@ keeps the token in case the restriction is lifted.
 
 This repository consumes `github.com/Silo-Server/silo-plugin-sdk` as a normal
 Go module dependency. CI and release builds run with `GOWORK=off` and expect
-the SDK version in `go.mod` to resolve from a published semver tag.
+the SDK version in [go.mod](go.mod) to resolve from a published semver tag.
+To work on the SDK and plugin together, use a local `go.work` file.
 
 ## Development
 
@@ -307,11 +308,6 @@ lost), and client-secret signing for it in the test provider.
 To try a build against a Silo server, upload the binary on the server's plugin
 page; Silo reads the manifest with `./plugin manifest`.
 
-**Temporary:** `go.mod` requires SDK `v0.22.0`, the release that carries the
-auth additions and is not tagged yet, and replaces it with a local SDK
-checkout. CI rejects that replace, so remove it once `v0.22.0` is published. For other multi-repository work, use a local
-`go.work` instead of a `replace`.
-
 ## Releases
 
 Releases are signed with GitHub artifact attestations. [CONTRIBUTING.md](CONTRIBUTING.md#release)
@@ -319,9 +315,8 @@ describes how maintainers cut a release and how to verify a downloaded binary.
 
 ## Contributing
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
-Changes to token validation, claim mapping, group rules, or the configuration
-should start as an issue.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for eligibility and validation.
+Maintainers and eligible contributors can submit bug fixes without a new issue.
 
 ## License
 
