@@ -115,8 +115,7 @@ type IdP struct {
 	// offline tokens while Offline Session Max Limited is off.
 	ZeroRefreshExpiresIn bool
 	// RefreshTokenExpiresIn, when set, is sent as refresh_token_expires_in
-	// with every refresh token (Google, when the person grants time-based
-	// access).
+	// with every refresh token (Google, for a token with a fixed end).
 	RefreshTokenExpiresIn int
 	// RotateRefreshTokens issues a new refresh token on every refresh and
 	// revokes the old one.

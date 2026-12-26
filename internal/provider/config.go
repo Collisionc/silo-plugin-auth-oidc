@@ -327,7 +327,8 @@ func (c Config) hasGroupRules() bool {
 // RequestedScopes returns the scopes to request: openid first, then the
 // configured scopes and the optional groups and offline_access toggles. With
 // Google's method offline_access is never sent, not even from Scopes: Google
-// does not list it, and a third-party report has Google refusing it.
+// does not list it, and public reports have Google refusing the sign-in with
+// invalid_scope.
 func (c Config) RequestedScopes() []string {
 	scopes := []string{"openid"}
 	google := c.googleOffline()

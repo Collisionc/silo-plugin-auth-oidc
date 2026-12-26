@@ -200,13 +200,13 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 			scopeMessage += fmt.Sprintf(" Refresh token lifetime is %s, so a refusal within it counts as a revocation:"+
 				" Silo ends the person's sessions and deletes their API keys.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshLifetime]))
 		} else {
-			scopeMessage += " Refresh token lifetime is blank, so a refused token signs no one out unless Google reported a lifetime for it;" +
+			scopeMessage += " Refresh token lifetime is blank, so a refused token counts as a revocation only if Google reported a lifetime for it;" +
 				" set it to 180d to detect revocations."
 		}
 		if cfg.RefreshTokenMaxLifetime > 0 {
-			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s, and a refusal after it never signs anyone out."+
+			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s, and a refusal after it never counts as a revocation."+
 				" Google documents a fixed cap only for a project with user type External in Testing status that requests scopes beyond openid, email and profile:"+
-				" its tokens end 7 days after consent, so enter 7d there; otherwise clear it.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
+				" its tokens end 7 days after consent, so enter 7d there, and clear it 8 days after publishing the project. For any other project, clear it.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
 		}
 	case cfg.RequestOfflineAccess:
 		scopeMessage += " Silo re-checks accounts with the refresh token when the provider grants offline_access." +

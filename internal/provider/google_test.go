@@ -349,7 +349,7 @@ func TestGoogleConnectionTestMessage(t *testing.T) {
 	}
 }
 
-// Google sends refresh_token_expires_in only for time-based access. It is a
+// Google sends refresh_token_expires_in for a token with a fixed end. It is a
 // lifetime hint with Google's method alone.
 func TestGoogleRefreshTokenExpiresIn(t *testing.T) {
 	t.Run("Google: the hint makes a refusal inside it a revocation", func(t *testing.T) {

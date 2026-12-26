@@ -203,7 +203,7 @@
             "label": "Request the groups scope",
             "control": "ADMIN_FORM_CONTROL_SWITCH",
             "default_value": false,
-            "description": "Adds the groups scope. Authelia, Pocket ID, Kanidm and Tinyauth need it for group rules; authentik and Keycloak send groups without it."
+            "description": "Adds the groups scope. Authelia, Pocket ID, Kanidm and Tinyauth need it for group rules; authentik and Keycloak send groups without it. Leave it off for Google, which refuses sign-ins that ask for it."
           },
           {
             "key": "request_offline_access",

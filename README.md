@@ -100,8 +100,7 @@ role, and manages sessions. The plugin holds no Silo account logic.
   exactly.
 - Treats a refused refresh token as a revocation only while the token is
   known to be inside its lifetime, from the provider's `refresh_expires_in`
-  (with Google's issuer, Google's `refresh_token_expires_in`, sent for
-  time-based access), the
+  (with Google's issuer, Google's `refresh_token_expires_in`), the
   `exp` of a JWT refresh token, or the **Refresh token lifetime**
   setting. Providers refuse expired and revoked tokens with the same
   `invalid_grant` error, so without a lifetime a refusal only reports that
@@ -202,15 +201,27 @@ Silo accounts from the provider.
 
 ### Google
 
-**Setup.** Leave the group rules empty: Google sends no groups claim. Google
-offers no PAR and no logout endpoint. Give Silo a Google Cloud project of its
-own, not only a client ID of its own: Google keeps consent per project, and
-revoking any app's access in a project ends the refresh tokens of every
-client in it, which the plugin reads as a revocation.
+**Who can sign in.** Google sends no groups claim, so a rule on group names
+admits no one. Without group rules, everyone the Google Cloud project admits
+can sign in. With user type External that is anyone with a Google Account;
+Testing status limits it to the listed test users only if Silo asks for more
+than `openid`, `email` and `profile`. Silo creates an account for each new
+person unless **Create accounts on first sign-in**, which is on by default, is
+off for this provider. In a project of a Google Cloud organization, user type
+Internal admits only that organization's members. Personal admits only the
+Google Account that created the application, and cannot be changed to another
+type later.
+
+**Setup.** Leave **Request the groups scope** off: Google refuses every
+sign-in that asks for the `groups` scope. Google offers no PAR and no logout
+endpoint. Give Silo a Google Cloud project of its own, not only a client ID of
+its own: Google keeps consent per project, and revoking any app's access in a
+project ends the refresh tokens of every client in it, which the plugin reads
+as a revocation.
 
 **Offline access.** **Request offline access** sends `access_type=offline`
-instead of the `offline_access` scope, which Google does not list (a
-third-party report has Google refusing it). Google documents a refresh token
+instead of the `offline_access` scope, which Google does not list and, by
+public reports, refuses with `invalid_scope`. Google documents a refresh token
 only at the first code exchange, and shows its consent screen by itself only
 when the person has not yet granted the requested scopes to the project;
 `prompt=consent` asks again. So Silo needs a sign-in with consent whenever it
@@ -229,14 +240,16 @@ The plugin asks for consent on every linking sign-in, which covers an account
 unlinked and linked again; Silo refuses to link an identity the account still
 holds. For everyone else, set **Prompt** to consent until each person has
 signed in again, then clear it. That takes at least Silo's session age limit
-(`auth.refresh_token_expiry`), since people sign in again only when a session
-ends.
+(`auth.refresh_token_expiry`, 30 days by default), since people sign in again
+only when a session ends. You can also leave it on consent: every sign-in then
+shows one more Google page and brings a new token.
 
 A sign-in that brings no refresh token keeps the one Silo holds. If Google has
 stopped accepting that one, it refuses the next re-check. Within **Refresh
 token lifetime** the refusal counts as a revocation, even for someone who has
-just signed in. The plugin drops the token either way, so the account then
-stays unchecked until a sign-in with consent.
+just signed in; leaving **Prompt** on consent prevents that. The plugin drops
+the token either way, so the account then stays unchecked until a sign-in with
+consent.
 
 Silo counts a refusal as unsupported, not as a revocation, when it lost the
 answer to the re-check before it, for example because the plugin stopped
@@ -247,15 +260,20 @@ tokens after six months without use, and with Google the plugin counts the
 lifetime from the last successful refresh, so a refusal within it counts as a
 revocation for as long as the account is re-checked. On a revocation Silo ends
 the person's sessions and deletes their API keys. With the lifetime blank, a
-refusal signs no one out unless Google reported a lifetime for the token; the
-sessions end at Silo's age limit instead.
+refusal counts as a revocation only if Google reported a lifetime for the
+token. Otherwise each session ends at Silo's age limit, counted from the
+sign-in that opened it, so a session already older than that ends at its next
+refresh. An account without password sign-in also loses its API keys and
+Audiobookshelf sessions once that long has passed since its last Google
+sign-in or successful re-check.
 
-Leave **Refresh token absolute lifetime** blank, except for a project with user
-type External in Testing status that requests scopes beyond `openid`, `email`
-and `profile` (through **Scopes**, or `groups` when **Request groups scope** is
-on). Google ends those authorizations, and their refresh tokens, 7 days after
-consent, so enter `7d` there. Such a project also admits only its listed test
-users.
+Leave **Refresh token absolute lifetime** blank, except for a project with
+user type External in Testing status that requests scopes beyond `openid`,
+`email` and `profile` through **Scopes**. Google ends those authorizations,
+and their refresh tokens, 7 days after consent, so enter `7d` there. After
+publishing the project, wait 8 days before clearing it: a token from Testing
+status can still end 7 days after consent, which would otherwise read as a
+revocation.
 
 **Token limits.** Google keeps at most 100 refresh tokens per Google Account
 and client ID, and has a larger limit per account across all clients; past

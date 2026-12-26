@@ -178,9 +178,9 @@ type TokenResponse struct {
 	// do not expire.
 	RefreshExpiresIn lenientSeconds `json:"refresh_expires_in"`
 	// RefreshTokenExpiresIn is Google's refresh token lifetime in seconds,
-	// sent only when the person granted time-based access. Zero means
-	// unknown. RefreshExpiry does not read it: the provider package reads it
-	// only for Google's issuer.
+	// sent when the token has a fixed end, as with time-based access or a
+	// project in Testing status. Zero means unknown. RefreshExpiry does not
+	// read it: the provider package reads it only for Google's issuer.
 	RefreshTokenExpiresIn lenientSeconds `json:"refresh_token_expires_in"`
 }
 

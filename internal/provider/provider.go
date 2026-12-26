@@ -497,9 +497,9 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		state.expiresAt = refreshExpiry(cfg, token, time.Now())
 	}
 	if cfg.isGoogle() {
-		// Google ends refresh tokens after six months without use and
-		// documents no rotation (its only sample refresh response, shown for
-		// DPoP, has no refresh token). Counting Refresh token lifetime from
+		// Google ends refresh tokens after six months without use and does
+		// not rotate them: its reference says that a refresh token comes only
+		// with the initial code exchange. Counting Refresh token lifetime from
 		// the last successful refresh keeps a refusal inside it a revocation
 		// for as long as the account is re-checked.
 		state.issuedAt = requested
@@ -719,7 +719,7 @@ func grpcError(err error) error {
 
 // refreshExpiry returns when the response's refresh token expires: from the
 // provider's hint (refresh_expires_in or a JWT exp), or with Google's method
-// from Google's refresh_token_expires_in, sent only for time-based access.
+// from Google's refresh_token_expires_in, sent when the token has a fixed end.
 // Another issuer's field of that name is not read: its meaning there is
 // unknown, and as a lifetime it would turn refusals into revocations.
 // Callers pass only responses that carry a refresh token.
