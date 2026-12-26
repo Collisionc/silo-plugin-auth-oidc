@@ -137,8 +137,8 @@ func TestGoogleSignInKeepsRefreshTokenAndChecks(t *testing.T) {
 	if slices.Contains(strings.Fields(query.Get("scope")), "offline_access") {
 		t.Errorf("scope %q carries offline_access, which Google does not list", query.Get("scope"))
 	}
-	if query.Has("prompt") {
-		t.Errorf("an ordinary sign-in sent prompt %q", query.Get("prompt"))
+	if query.Has("prompt") || query.Has("claims") {
+		t.Error("an ordinary sign-in requested a prompt or additional claims")
 	}
 	refresh := storedRefreshToken(result.account)
 	if refresh == "" {
@@ -213,34 +213,55 @@ func TestGoogleSignInWithoutRefreshTokenKeepsStoredState(t *testing.T) {
 	}
 
 	// alice has consented, so Google returns no refresh token now.
-	second := signIn(t, p, idp, "alice").account
-	requireAccount(t, second)
-	if second.GetRefreshState() != nil {
-		t.Fatalf("a sign-in without a refresh token sent refresh_state %v; unset keeps the stored one", second.GetRefreshState().AsMap())
+	second := signIn(t, p, idp, "alice")
+	requireAccount(t, second.account)
+	if mustQuery(t, second.init.GetAuthorizeUrl()).Has("prompt") || second.account.GetRefreshState() != nil {
+		t.Fatal("an ordinary repeat sign-in forced consent or replaced the stored grant")
 	}
+	requireStatus(t, checkAccount(t, p, first), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+}
+
+func TestGoogleExplicitConsentDoesNotKeepStaleToken(t *testing.T) {
+	idp := googleIdP(t)
+	cfg := baseSettings(idp)
+	p := newGoogleProvider(t, idp, cfg)
+	first := signIn(t, p, idp, "alice").account
+	requireAccount(t, first)
+	idp.Revoke()
+	idp.Set(func(idp *oidctest.IdP) { idp.OmitRefreshToken = true })
+	cfg.connection["prompt"] = "consent"
+	p = newGoogleProvider(t, idp, cfg)
+	next := signIn(t, p, idp, "alice").account
+	requireAccount(t, next)
+	requireStateKeys(t, next.GetRefreshState(), refreshIDToken, refreshSubject)
+	requireStatus(t, checkAccount(t, p, next), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
 }
 
 func TestGooglePrompt(t *testing.T) {
-	tests := []struct {
-		name       string
-		host       string
-		configured string
-		linking    bool
-		want       string
+	for _, tt := range []struct {
+		name, prompt, configured string
+		linking, offline         bool
+		want                     string
+		fresh, wantErr           bool
 	}{
-		{"ordinary sign-in", "", "", false, ""},
-		{"linking sign-in", "", "", true, "consent"},
-		{"linking sign-in with the host's login", "login", "", true, "login consent"},
-		{"Prompt setting consent", "consent", "consent", false, "consent"},
-		{"Prompt setting consent with the host's select_account", "select_account", "consent", false, "select_account consent"},
-		{"Prompt setting login with the host's select_account", "select_account", "login", false, "select_account"},
-		{"consent already there", "login consent", "consent", true, "login consent"},
-		{"none is left alone", "none", "consent", true, "none"},
-	}
-	for _, tt := range tests {
+		{"ordinary", "", "", false, true, "", false, false},
+		{"link", "", "", true, true, "select_account consent", true, false},
+		{"host login at link", "login", "", true, true, "select_account consent", true, false},
+		{"link without offline access", "login", "", true, false, "select_account", true, false},
+		{"explicit login", "login", "", false, true, "select_account", true, false},
+		{"configured consent", "consent", "consent", false, true, "consent", false, false},
+		{"consent survives switch", "select_account", "consent", false, true, "select_account consent", false, false},
+		{"switch overrides login", "select_account", "login", false, true, "select_account", false, false},
+		{"consent once", "login consent", "consent", true, true, "select_account consent", true, false},
+		{"silent", "none", "consent", false, true, "none", false, false},
+		{"silent linking", "none", "consent", true, true, "", false, true},
+		{"unknown Google prompt", "create", "", false, true, "", false, true},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := googlePrompt(tt.host, tt.configured, tt.linking); got != tt.want {
-				t.Errorf("googlePrompt(%q, %q, %v) = %q, want %q", tt.host, tt.configured, tt.linking, got, tt.want)
+			cfg := Config{Issuer: oidc.GoogleIssuer, Prompt: tt.configured, RequestOfflineAccess: tt.offline}
+			got, fresh, err := cfg.googlePrompt(tt.prompt, tt.linking)
+			if got != tt.want || fresh != tt.fresh || (err != nil) != tt.wantErr {
+				t.Errorf("prompt=%q fresh=%v error=%v, want %q fresh=%v error=%v", got, fresh, err, tt.want, tt.fresh, tt.wantErr)
 			}
 		})
 	}
@@ -255,10 +276,17 @@ func TestGoogleConsentPrompts(t *testing.T) {
 		idp := googleIdP(t)
 		p := newGoogleProvider(t, idp, baseSettings(idp))
 		requireAccount(t, signIn(t, p, idp, "alice").account)
+		idp.Set(func(idp *oidctest.IdP) {
+			idp.MutateIDToken = func(claims map[string]any) { claims["auth_time"] = claims["iat"] }
+		})
 		linked := signInWith(t, p, idp, "alice", &pluginv1.InitAuthorizeRequest{Linking: true, Prompt: "login"})
 		requireAccount(t, linked.account)
-		if got := mustQuery(t, linked.init.GetAuthorizeUrl()).Get("prompt"); got != "login consent" {
-			t.Errorf("linking prompt = %q, want %q", got, "login consent")
+		query := mustQuery(t, linked.init.GetAuthorizeUrl())
+		if got := query.Get("prompt"); got != "select_account consent" {
+			t.Errorf("linking prompt = %q, want select_account consent", got)
+		}
+		if query.Get("claims") != `{"id_token":{"auth_time":{"essential":true}}}` {
+			t.Error("linking did not request auth_time in the ID token")
 		}
 		if storedRefreshToken(linked.account) == "" {
 			t.Fatal("the linking sign-in kept no refresh token")
@@ -291,6 +319,111 @@ func TestGoogleConsentPrompts(t *testing.T) {
 			t.Errorf("prompt = %q, access_type = %q; want login and none", query.Get("prompt"), query.Get("access_type"))
 		}
 	})
+}
+
+func TestGoogleFreshLoginRequiresSignedAuthTime(t *testing.T) {
+	idp := googleIdP(t)
+	cfg := baseSettings(idp)
+	cfg.connection["request_offline_access"] = false
+	p := newGoogleProvider(t, idp, cfg)
+	for _, tt := range []struct {
+		name     string
+		authTime any
+	}{
+		{"missing", nil},
+		{"invalid", "now"},
+		{"existing session", time.Now().Add(-time.Minute).Unix()},
+		{"future", time.Now().Add(time.Hour).Unix()},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			idp.Set(func(idp *oidctest.IdP) {
+				idp.MutateIDToken = func(claims map[string]any) {
+					if tt.authTime != nil {
+						claims["auth_time"] = tt.authTime
+					}
+				}
+			})
+			for _, req := range []*pluginv1.InitAuthorizeRequest{{Linking: true}, {Prompt: "login"}} {
+				result := signInWith(t, p, idp, "alice", req)
+				requireDenial(t, result.account, pluginv1.AuthDenial_AUTH_DENIAL_INVALID_CREDENTIALS, "auth_time")
+				query := mustQuery(t, result.init.GetAuthorizeUrl())
+				if query.Get("prompt") != "select_account" || !query.Has("claims") || query.Has("access_type") {
+					t.Error("fresh login without offline access must request account selection and auth_time only")
+				}
+			}
+		})
+	}
+	// A configured login prompt also requires a new session, unless Silo
+	// explicitly overrides it to switch accounts.
+	idp.Set(func(idp *oidctest.IdP) { idp.MutateIDToken = nil })
+	cfg.connection["prompt"] = "login"
+	p = newGoogleProvider(t, idp, cfg)
+	requireDenial(t, signIn(t, p, idp, "alice").account, pluginv1.AuthDenial_AUTH_DENIAL_INVALID_CREDENTIALS, "auth_time")
+	switched := signInWith(t, p, idp, "alice", &pluginv1.InitAuthorizeRequest{Prompt: "select_account"})
+	requireAccount(t, switched.account)
+	if mustQuery(t, switched.init.GetAuthorizeUrl()).Has("claims") {
+		t.Error("account selection requested additional claims")
+	}
+}
+
+// Google currently offers no PAR. If discovery advertises it, the login
+// requirements must travel with the pushed request, never in the browser URL.
+func TestGoogleLinkWithPushedAuthorization(t *testing.T) {
+	idp := googleIdP(t)
+	idp.Set(func(idp *oidctest.IdP) {
+		idp.PAR = true
+		idp.MutateIDToken = func(claims map[string]any) { claims["auth_time"] = claims["iat"] }
+	})
+	p := newGoogleProvider(t, idp, baseSettings(idp))
+	result := signInWith(t, p, idp, "alice", &pluginv1.InitAuthorizeRequest{Linking: true, Prompt: "login"})
+	requireAccount(t, result.account)
+	if !slices.Equal(queryKeys(t, result.init.GetAuthorizeUrl()), []string{"client_id", "request_uri"}) {
+		t.Error("unexpected authorization parameters in the browser URL")
+	}
+	push := idp.LastPush().Form
+	fields := result.init.GetProviderState().GetFields()
+	if push.Get("prompt") != "select_account consent" || push.Get("access_type") != "offline" ||
+		push.Get("claims") != `{"id_token":{"auth_time":{"essential":true}}}` ||
+		push.Get("nonce") != fields[stateNonce].GetStringValue() || push.Get("state") != fields[stateState].GetStringValue() ||
+		push.Get("code_challenge_method") != "S256" || push.Get("code_challenge") != oidc.S256Challenge(fields[stateCodeVerifier].GetStringValue()) {
+		t.Error("the pushed request did not carry the complete Google linking parameters")
+	}
+}
+
+func TestGoogleTestingCapSurvivesPublishing(t *testing.T) {
+	idp := googleIdP(t)
+	cfg := withMaxLifetime(withLifetime(baseSettings(idp), "180d"), "7d")
+	p := newGoogleProvider(t, idp, cfg)
+	account := signIn(t, p, idp, "alice").account
+	requireAccount(t, account)
+	state := parseRefreshFields(account.GetRefreshState())
+	if state.capAt.Sub(state.grantedAt) != 7*day || !state.expiresAt.IsZero() {
+		t.Fatal("the Testing cap should be recorded separately from a provider expiry hint")
+	}
+	// A grant saved before the cap field was added picks it up at a check.
+	legacy := withStateFields(t, account, func(fields map[string]any) { delete(fields, refreshCapAt) })
+	updated := checkAccount(t, p, legacy)
+	requireStatus(t, updated, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	if !parseRefreshFields(updated.GetAccount().GetRefreshState()).capAt.Equal(state.capAt) {
+		t.Fatal("the existing grant did not pick up its absolute cap")
+	}
+	old := withStateFields(t, account, func(fields map[string]any) {
+		grantedAgo(9 * day)(fields)
+		issuedAgo(9 * day)(fields)
+		fields[refreshCapAt] = float64(time.Now().Add(-2 * day).Unix())
+	})
+	published := newGoogleProvider(t, idp, withMaxLifetime(cfg, ""))
+	// A success past the recorded cap proves the token outlived it.
+	active := checkAccount(t, published, old)
+	requireStatus(t, active, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+	idp.Revoke()
+	requireStatus(t, checkAccount(t, published, active.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
+	// If the first check after publishing finds an expired grant instead,
+	// the previous cap still protects that user from a false revocation.
+	expired := checkAccount(t, published, old)
+	requireStatus(t, expired, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+	requireStateKeys(t, expired.GetAccount().GetRefreshState(), refreshIDToken, refreshSubject)
+	requireStatus(t, checkAccount(t, published, account), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
 }
 
 // Google's refresh tokens expire after six months without use, and Google
@@ -333,7 +466,7 @@ func TestGoogleConnectionTestMessage(t *testing.T) {
 	typed := baseSettings(idp)
 	typed.connection["scopes"] = "openid email profile offline_access"
 	blank := stepsByID(runTest(t, p, typed))[stepScopes].GetMessage()
-	for _, want := range []string{"access_type=offline", "Prompt to consent", "set it to 180d"} {
+	for _, want := range []string{"access_type=offline", "Leave Prompt blank", "Prompt to consent", "set it to 180d", "Session age claims"} {
 		if !strings.Contains(blank, want) {
 			t.Errorf("scopes message lacks %q: %q", want, blank)
 		}
@@ -411,7 +544,6 @@ func TestGoogleUnredeemedTokenIsHandedBack(t *testing.T) {
 		{name: "signing keys hang", outage: func(idp *oidctest.IdP) { idp.JWKSDelay = time.Minute }, timeout: 2 * time.Second},
 		{name: "client secret refused", outage: func(idp *oidctest.IdP) { idp.ClientSecret = "rotated-at-google" }},
 		{name: "settings incomplete", change: func(connection map[string]any) { connection["client_id"] = "" }},
-		{name: "issuer mistyped", change: func(connection map[string]any) { connection["issuer_url"] = connection["issuer_url"].(string) + "/" }},
 		{name: "too little time left", timeout: minRefreshBudget - time.Second},
 	}
 	for _, tt := range tests {

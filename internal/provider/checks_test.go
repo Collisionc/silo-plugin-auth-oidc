@@ -378,10 +378,7 @@ func TestCheckAccountRequiringGroupsWithoutFreshGroups(t *testing.T) {
 }
 
 func TestCheckAccountGroupSourceIsTheConfiguredIssuer(t *testing.T) {
-	// The stored ID token comes from an issuer the settings no longer name,
-	// and the refresh returns groups only in userinfo. Those groups came from
-	// the configured issuer, so the source must name it, not the stored one,
-	// or Silo would keep applying rules confirmed for the old issuer.
+	// A refresh without an ID token gets fresh groups only from userinfo.
 	idp := newIdP(t)
 	idp.AddUser("dave", &oidctest.User{Subject: "dave-sub", UserinfoClaims: map[string]any{"groups": []any{"silo-users"}}})
 	idp.Set(func(idp *oidctest.IdP) { idp.OmitIDTokenOnRefresh = true })
@@ -389,26 +386,21 @@ func TestCheckAccountGroupSourceIsTheConfiguredIssuer(t *testing.T) {
 	account := signIn(t, p, idp, "dave").account
 	requireAccount(t, account)
 
-	const oldIssuer = "https://old-idp.example"
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.HS256, Key: []byte("0123456789abcdef0123456789abcdef")}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signed, err := signer.Sign([]byte(`{"iss":"` + oldIssuer + `","sub":"dave-sub"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldIDToken, err := signed.CompactSerialize()
-	if err != nil {
-		t.Fatal(err)
-	}
-	account.GetRefreshState().GetFields()[refreshIDToken] = structpb.NewStringValue(oldIDToken)
-	account.ExternalSubject = oldIssuer + "|dave-sub"
-
 	resp := checkAccountRequiringGroups(t, p, account)
 	requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
 	if got, want := resp.GetAccount().GetGroupMembership().GetSource(), groupSource(idp.Issuer, idp.ClientID, defaultGroupsClaim); got != want {
 		t.Fatalf("group_membership source = %q, want the configured issuer's %q", got, want)
+	}
+}
+
+func TestCheckAccountDoesNotUseAnotherIssuersGrantForGroups(t *testing.T) {
+	old, current := newIdP(t), newIdP(t)
+	account := signIn(t, newProvider(t, baseSettings(old)), old, "alice").account
+	requireAccount(t, account)
+	resp := checkAccountRequiringGroups(t, newProvider(t, baseSettings(current)), account)
+	requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+	if tokenCount(current) != 0 || resp.GetAccount().GetGroupMembership() != nil || resp.GetAccount().GetRefreshState() != nil {
+		t.Error("another issuer's grant was presented, confirmed or used for groups")
 	}
 }
 

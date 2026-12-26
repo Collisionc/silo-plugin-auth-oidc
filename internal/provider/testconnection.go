@@ -178,23 +178,32 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 
 	requested := cfg.RequestedScopes()
 	scopeMessage := "Requesting " + strings.Join(requested, " ") + "."
-	if len(doc.ScopesSupported) > 0 {
-		var missing []string
-		for _, scope := range requested {
-			if !slices.Contains(doc.ScopesSupported, scope) {
-				missing = append(missing, scope)
+	var missing []string
+	var extraGoogleScopes bool
+	for _, scope := range requested {
+		if cfg.isGoogle() {
+			if name := googleIdentityScope(scope); name == "" {
+				extraGoogleScopes = true
+			} else if name != scope && slices.Contains(doc.ScopesSupported, name) {
+				continue
 			}
 		}
-		if len(missing) > 0 {
-			scopeMessage += fmt.Sprintf(" Not advertised by the provider: %s. Some providers refuse the sign-in for unknown scopes.", strings.Join(missing, ", "))
+		if len(doc.ScopesSupported) > 0 && !slices.Contains(doc.ScopesSupported, scope) {
+			missing = append(missing, scope)
 		}
+	}
+	if len(missing) > 0 {
+		scopeMessage += fmt.Sprintf(" Not advertised by the provider: %s. Some providers refuse the sign-in for unknown scopes.", strings.Join(missing, ", "))
+	}
+	if cfg.isGoogle() {
+		scopeMessage += " Google linking and Login require a published, verified app with Session age claims enabled." +
+			" Sign in to Google after starting the flow in Silo. An existing session alone cannot provide a fresh auth_time."
 	}
 	switch {
 	case cfg.googleOffline():
-		scopeMessage += " Google does not list the offline_access scope: Silo asks for a refresh token with access_type=offline instead." +
-			" Google documents a refresh token only at the first code exchange, and asks for consent by itself only when the person has not yet granted" +
-			" Silo's Google Cloud project, so each person needs one sign-in with consent before Silo can re-check them." +
-			" Linking sign-ins always ask for it; for people who already use Google with Silo, set Prompt to consent until everyone has signed in again." +
+		scopeMessage += " Silo requests access_type=offline. Leave Prompt blank to let Google ask for missing consent." +
+			" Linking always requests consent. If Google already has consent but Silo lacks a working refresh token," +
+			" set Prompt to consent until the affected people sign in again, then clear it." +
 			" Google's refresh tokens stop working after six months without use, and Silo counts Refresh token lifetime from the last successful refresh."
 		if cfg.RefreshTokenLifetime > 0 {
 			scopeMessage += fmt.Sprintf(" Refresh token lifetime is %s, so a refusal within it counts as a revocation:"+
@@ -204,9 +213,14 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 				" set it to 180d to detect revocations."
 		}
 		if cfg.RefreshTokenMaxLifetime > 0 {
-			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s, and a refusal after it never counts as a revocation."+
-				" Google documents a fixed cap only for a project with user type External in Testing status that requests scopes beyond openid, email and profile:"+
-				" its tokens end 7 days after consent, so enter 7d there, and clear it 8 days after publishing the project. For any other project, clear it.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
+			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s. A refusal at or after that age counts as expiry.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
+		}
+		if extraGoogleScopes {
+			scopeMessage += " If the project has user type External and is in Testing, set Refresh token absolute lifetime to 7d." +
+				" With these scopes Google ends refresh tokens 7 days after consent. Without the cap, expiry can look like a revocation."
+		}
+		if extraGoogleScopes || cfg.RefreshTokenMaxLifetime > 0 {
+			scopeMessage += " After publishing or reducing scopes, keep the cap until Silo has replaced or dropped all tokens subject to it."
 		}
 	case cfg.RequestOfflineAccess:
 		scopeMessage += " Silo re-checks accounts with the refresh token when the provider grants offline_access." +
@@ -223,7 +237,8 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 				" otherwise enter the realm's Offline Session Idle (30d by default)."
 		}
 	default:
-		scopeMessage += " Without offline access Silo does not re-check accounts at the provider; their sessions get an absolute age limit."
+		scopeMessage += " Request offline access is off. Silo can still re-check an account with a stored refresh token until the person's next sign-in." +
+			" Without a usable token, sessions get an absolute age limit."
 	}
 	run.pass(stepScopes, "Scopes", scopeMessage)
 
@@ -237,6 +252,21 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 		}
 	}
 	return run.response(), nil
+}
+
+// googleIdentityScope returns the discovery name for a scope exempt from
+// Google's seven-day Testing limit, or an empty string for any other scope.
+func googleIdentityScope(scope string) string {
+	switch scope {
+	case "openid", "email", "profile":
+		return scope
+	case "https://www.googleapis.com/auth/userinfo.email":
+		return "email"
+	case "https://www.googleapis.com/auth/userinfo.profile":
+		return "profile"
+	default:
+		return ""
+	}
 }
 
 // pushedAuthorization runs the par step and reports whether the test goes on.
@@ -275,14 +305,16 @@ func (r *testRun) pushedAuthorization(ctx context.Context, cfg Config, client *o
 		r.fail(stepPAR, labelPAR, "Could not generate a test request: "+err.Error())
 		return false
 	}
-	_, err = client.PushAuthorization(ctx, doc, oidc.AuthRequest{
-		RedirectURI:   probeRedirectURI,
-		State:         "silo-connection-test",
-		Nonce:         nonce,
-		CodeChallenge: oidc.S256Challenge(verifier),
-		Scopes:        cfg.RequestedScopes(),
-		Prompt:        cfg.Prompt,
-	})
+	request, err := cfg.authRequest(cfg.Prompt, false)
+	if err != nil {
+		r.fail(stepPAR, labelPAR, err.Error())
+		return false
+	}
+	request.RedirectURI = probeRedirectURI
+	request.State = "silo-connection-test"
+	request.Nonce = nonce
+	request.CodeChallenge = oidc.S256Challenge(verifier)
+	_, err = client.PushAuthorization(ctx, doc, request)
 	var oauthErr *oidc.OAuthError
 	var answerErr *oidc.AnswerError
 	switch {

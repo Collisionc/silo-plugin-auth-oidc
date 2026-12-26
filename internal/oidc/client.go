@@ -83,19 +83,18 @@ const (
 const maxRequestURIBytes = 2048
 
 // OAuthError is an OAuth 2.0 error response from the token endpoint or the
-// pushed authorization request endpoint. Description is set only for the
-// token endpoint: a PAR endpoint may echo request values in it.
+// pushed authorization request endpoint. Only known codes are safe to show.
+// Neither endpoint's error description is safe to log.
 type OAuthError struct {
-	Endpoint    string
-	Status      int
-	Code        string
-	Description string
+	Endpoint string
+	Status   int
+	Code     string
+	// ReauthRequired identifies Google's session policy response. It is
+	// meaningful only for a Google refresh grant.
+	ReauthRequired bool
 }
 
 func (e *OAuthError) Error() string {
-	if e.Description != "" {
-		return fmt.Sprintf("%s answered %d %s: %s", e.Endpoint, e.Status, e.Code, e.Description)
-	}
 	return fmt.Sprintf("%s answered %d %s", e.Endpoint, e.Status, e.Code)
 }
 
@@ -115,9 +114,8 @@ func (e *AnswerError) Error() string {
 
 func (e *AnswerError) Unwrap() error { return ErrConfig }
 
-// knownOAuthErrors are the error codes a PAR answer may carry, from RFC 6749,
-// RFC 9126, RFC 9101, and OpenID Connect Core. Any other value is reported as
-// unknown_error, so the plugin never repeats text the provider made up.
+// knownOAuthErrors are safe to report in logs, denials and connection tests.
+// Unknown codes, like error descriptions, may echo request values.
 var knownOAuthErrors = []string{
 	"invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
 	"unsupported_grant_type", "invalid_scope", "access_denied", "unsupported_response_type",
@@ -602,6 +600,9 @@ type AuthRequest struct {
 	Scopes        []string
 	Prompt        string
 	LoginHint     string
+	// RequestAuthTime asks for the user's most recent authentication time
+	// in the signed ID token. The caller checks it on code exchange.
+	RequestAuthTime bool
 	// AccessType is Google's access_type parameter; offline asks Google for
 	// a refresh token. Empty sends none.
 	AccessType string
@@ -628,6 +629,9 @@ func (r AuthRequest) values(clientID string) url.Values {
 	}
 	if r.AccessType != "" {
 		values.Set("access_type", r.AccessType)
+	}
+	if r.RequestAuthTime {
+		values.Set("claims", `{"id_token":{"auth_time":{"essential":true}}}`)
 	}
 	return values
 }
@@ -804,18 +808,21 @@ func (c *Client) token(ctx context.Context, form url.Values) (*TokenResponse, er
 	}
 	if statusCode != http.StatusOK {
 		var oauthErr struct {
-			Error            string `json:"error"`
-			ErrorDescription string `json:"error_description"`
+			Error   string        `json:"error"`
+			Subtype lenientString `json:"error_subtype"`
 		}
 		_ = json.Unmarshal(body, &oauthErr)
 		code := oauthErr.Error
 		if code == "" && statusCode == http.StatusUnauthorized {
 			code = "invalid_client"
 		}
-		if code == "" {
+		if !slices.Contains(knownOAuthErrors, code) && code != "admin_policy_enforced" && code != "org_internal" {
 			code = "unknown_error"
 		}
-		return nil, &OAuthError{Endpoint: EndpointToken, Status: statusCode, Code: code, Description: truncate(oauthErr.ErrorDescription, 200)}
+		return nil, &OAuthError{
+			Endpoint: EndpointToken, Status: statusCode, Code: code,
+			ReauthRequired: code == "invalid_grant" && (oauthErr.Subtype == "invalid_rapt" || oauthErr.Subtype == "rapt_required"),
+		}
 	}
 	var token TokenResponse
 	if err := json.Unmarshal(body, &token); err != nil {
@@ -962,11 +969,4 @@ func redactURLError(err error) error {
 		return urlErr.Err
 	}
 	return err
-}
-
-func truncate(value string, limit int) string {
-	if len(value) <= limit {
-		return value
-	}
-	return value[:limit] + "..."
 }

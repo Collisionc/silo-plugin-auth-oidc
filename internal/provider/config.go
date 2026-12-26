@@ -288,8 +288,8 @@ func (c Config) Problems() []string {
 // googleOffline reports whether offline access uses Google's method:
 // Request offline access is on and the issuer is exactly Google's. The
 // sign-in then sends access_type=offline without the offline_access scope,
-// keeps the refresh token Google returns without a scope check, and leaves
-// the stored refresh state alone when Google returns none. Every other
+// keeps the refresh token Google returns without a scope check, and preserves
+// an existing grant on a repeat sign-in without explicit consent. Every other
 // issuer keeps the scope method: a refresh token there without
 // offline_access granted may be bound to the browser session.
 //
@@ -303,6 +303,13 @@ func (c Config) googleOffline() bool {
 // isGoogle reports whether the issuer is exactly Google's.
 func (c Config) isGoogle() bool {
 	return c.Issuer == c.google()
+}
+
+// ownsGrant checks the issuer and client of a stored, previously verified
+// ID token before sending a refresh token or a logout hint.
+func (c Config) ownsGrant(claims map[string]any) bool {
+	iss, _ := claims["iss"].(string)
+	return oidc.MatchIssuer(c.Issuer, iss, c.isGoogle()) && oidc.IssuedTo(claims, c.ClientID)
 }
 
 // issuedByGoogle reports whether ID token claims name Google as the issuer,

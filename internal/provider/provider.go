@@ -29,11 +29,14 @@ const (
 	stateNonce        = "nonce"
 	stateRedirectURI  = "redirect_uri"
 	stateState        = "state"
+	stateAuthSince    = "auth_since"
+	stateConsent      = "google_consent"
 
 	refreshToken     = "refresh_token"
 	refreshExpiresAt = "refresh_expires_at"
 	refreshIssuedAt  = "refresh_issued_at"
 	refreshGrantedAt = "refresh_granted_at"
+	refreshCapAt     = "refresh_cap_at"
 	refreshUncertain = "refresh_uncertain"
 	refreshIDToken   = "id_token"
 	refreshSubject   = "sub"
@@ -53,11 +56,6 @@ const (
 	// expired, so a check does not race the provider's clock.
 	refreshExpiryMargin = time.Minute
 )
-
-// identityClaims are the stored ID token claims a re-check may reuse when the
-// refresh returns no new ID token. Profile and group claims are never reused:
-// they would be stale.
-var identityClaims = []string{"iss", "sub", "tid", "oid"}
 
 // googleRestrictions are the errors with which Google refuses a refresh while
 // the account may not use Silo's client. Its token endpoint documents the
@@ -147,9 +145,7 @@ func (p *Provider) Authenticate(context.Context, *pluginv1.AuthenticateRequest) 
 }
 
 // InitAuthorize builds the authorization URL with PKCE S256 and a nonce, and
-// returns the verifier and nonce as provider_state for ExchangeCode. With
-// Google's offline method it adds access_type=offline, and consent to the
-// prompt where googlePrompt says so. When
+// returns the verifier and nonce as provider_state for ExchangeCode. When
 // pushed authorization requests are in use (see usePAR), it pushes the
 // parameters to the provider first, and the URL carries only client_id and
 // request_uri. A failed push fails the start; it is never retried as a
@@ -169,10 +165,9 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 		}
 		prompt = req.GetPrompt()
 	}
-	var accessType string
-	if cfg.googleOffline() {
-		accessType = "offline"
-		prompt = googlePrompt(prompt, cfg.Prompt, req.GetLinking())
+	request, err := cfg.authRequest(prompt, req.GetLinking())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	doc, err := client.Discovery(ctx)
 	if err != nil {
@@ -186,16 +181,11 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 	if err != nil {
 		return nil, status.Error(codes.Internal, "generate nonce")
 	}
-	request := oidc.AuthRequest{
-		RedirectURI:   req.GetRedirectUri(),
-		State:         req.GetState(),
-		Nonce:         nonce,
-		CodeChallenge: oidc.S256Challenge(verifier),
-		Scopes:        cfg.RequestedScopes(),
-		Prompt:        prompt,
-		LoginHint:     req.GetLoginHint(),
-		AccessType:    accessType,
-	}
+	request.RedirectURI = req.GetRedirectUri()
+	request.State = req.GetState()
+	request.Nonce = nonce
+	request.CodeChallenge = oidc.S256Challenge(verifier)
+	request.LoginHint = req.GetLoginHint()
 	par, err := usePAR(cfg, doc)
 	if err != nil {
 		return nil, grpcError(err)
@@ -212,36 +202,66 @@ func (p *Provider) InitAuthorize(ctx context.Context, req *pluginv1.InitAuthoriz
 			return nil, grpcError(err)
 		}
 	}
-	providerState, err := structpb.NewStruct(map[string]any{
+	state := map[string]any{
 		stateCodeVerifier: verifier,
 		stateNonce:        nonce,
 		stateRedirectURI:  req.GetRedirectUri(),
 		stateState:        req.GetState(),
-	})
+	}
+	if request.RequestAuthTime {
+		state[stateAuthSince] = time.Now().Unix()
+	}
+	if cfg.googleOffline() && slices.Contains(strings.Fields(request.Prompt), "consent") {
+		state[stateConsent] = true
+	}
+	providerState, err := structpb.NewStruct(state)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "encode provider state")
 	}
 	return &pluginv1.InitAuthorizeResponse{AuthorizeUrl: authorizeURL, ProviderState: providerState}, nil
 }
 
-// googlePrompt returns the prompt for a sign-in with Google's offline
-// method. Google documents a refresh token only at the first code exchange,
-// and shows its consent screen by itself only when the person has not yet
-// granted the requested scopes to Silo's Google Cloud project; prompt=consent
-// asks again. So it adds consent to every linking sign-in, which covers an
-// account unlinked and linked again, and to every sign-in while the Prompt
-// setting includes consent, which a prompt sent by the host (login when
-// linking, select_account for Switch account) would otherwise replace. A
-// prompt of none is left alone: it must not show any page.
-func googlePrompt(prompt, configured string, linking bool) string {
+// authRequest applies the same scopes and prompt rules to both sign-in
+// transports and the connection test's pushed request.
+func (c Config) authRequest(prompt string, linking bool) (oidc.AuthRequest, error) {
+	request := oidc.AuthRequest{Scopes: c.RequestedScopes(), Prompt: prompt}
+	if !c.isGoogle() {
+		return request, nil
+	}
+	if c.googleOffline() {
+		request.AccessType = "offline"
+	}
+	var err error
+	request.Prompt, request.RequestAuthTime, err = c.googlePrompt(prompt, linking)
+	return request, err
+}
+
+// Google supports account selection but cannot force reauthentication.
+// For linking and an effective login prompt, also require a signed auth_time
+// proving a new login during this request. Consent alone cannot prove it.
+// https://developers.google.com/identity/siwg/security-bundle
+func (c Config) googlePrompt(prompt string, linking bool) (string, bool, error) {
 	values := strings.Fields(prompt)
-	if slices.Contains(values, "none") || slices.Contains(values, "consent") {
-		return prompt
+	if slices.Contains(values, "none") {
+		if linking {
+			return "", false, errors.New("linking a Google account requires an interactive sign-in")
+		}
+		return "none", false, nil
 	}
-	if !linking && !slices.Contains(strings.Fields(configured), "consent") {
-		return prompt
+	if slices.Contains(values, "create") {
+		return "", false, errors.New("the create prompt is unsupported by Google")
 	}
-	return strings.Join(append(values, "consent"), " ")
+	fresh := linking || slices.Contains(values, "login")
+	var prompts []string
+	if fresh || slices.Contains(values, "select_account") {
+		prompts = append(prompts, "select_account")
+	}
+	// Let Google ask for missing grants on ordinary sign-ins. A link has
+	// no stored token, even if a previous link already granted consent.
+	if slices.Contains(values, "consent") || (c.googleOffline() && (linking || slices.Contains(strings.Fields(c.Prompt), "consent"))) {
+		prompts = append(prompts, "consent")
+	}
+	return strings.Join(prompts, " "), fresh, nil
 }
 
 // usePAR decides whether a sign-in pushes its authorization request. It
@@ -310,7 +330,9 @@ func (p *Provider) ExchangeCode(ctx context.Context, req *pluginv1.ExchangeCodeR
 	if err != nil {
 		return p.denyFor("code exchange", err), nil
 	}
-	idClaims, err := client.VerifyIDToken(ctx, token.IDToken, oidc.Expectations{Nonce: nonce, CheckNonce: true})
+	idClaims, err := client.VerifyIDToken(ctx, token.IDToken, oidc.Expectations{
+		Nonce: nonce, CheckNonce: true, AuthenticatedSince: unixField(stateFields[stateAuthSince]),
+	})
 	if err != nil {
 		return p.denyFor("id_token", err), nil
 	}
@@ -326,12 +348,10 @@ func (p *Provider) ExchangeCode(ctx context.Context, req *pluginv1.ExchangeCodeR
 	if err != nil {
 		return deny(pluginv1.AuthDenial_AUTH_DENIAL_PROVIDER_UNAVAILABLE, err.Error()), nil
 	}
-	if cfg.googleOffline() && token.RefreshToken == "" {
-		// Google documents a refresh token only at the first code exchange
-		// and says to keep it; it documents no revocation of the earlier one
-		// by a later sign-in. Leaving refresh_state unset keeps the stored
-		// state, so the account stays checkable; replacing it would drop the
-		// token.
+	if cfg.googleOffline() && token.RefreshToken == "" && !stateFields[stateConsent].GetBoolValue() {
+		// On an ordinary repeat sign-in Google may omit an existing token.
+		// Preserve it. After explicit re-consent, replace the old grant even
+		// if the new grant lacks a refresh token.
 		p.logger.Debug("sign-in: Google returned no refresh token; the stored refresh state is kept")
 		return account, nil
 	}
@@ -341,6 +361,7 @@ func (p *Provider) ExchangeCode(ctx context.Context, req *pluginv1.ExchangeCodeR
 		state.expiresAt = refreshExpiry(cfg, token, time.Now())
 		state.issuedAt = requested
 		state.grantedAt = requested
+		state.rememberGoogleCap(cfg)
 	} else if token.RefreshToken != "" {
 		p.logger.Debug("sign-in: refresh token not kept; offline access was not requested or not granted")
 	}
@@ -382,22 +403,14 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	if stored.refresh == "" {
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil), nil
 	}
-	identity := map[string]any{}
-	var idClaims map[string]any
-	if stored.idToken != "" {
-		if claims, err := oidc.UnverifiedClaims(stored.idToken); err == nil {
-			idClaims = claims
-			for _, name := range identityClaims {
-				if value, ok := claims[name]; ok {
-					identity[name] = value
-				}
-			}
-			if stored.sub == "" {
-				stored.sub, _ = claims["sub"].(string)
-			}
-		}
-	}
+	// The host protects refresh_state at rest. Read the previously verified
+	// ID token only to identify the grant, never to refresh profile data.
+	idClaims, _ := oidc.UnverifiedClaims(stored.idToken)
+	sub, _ := idClaims["sub"].(string)
 	if stored.sub == "" {
+		stored.sub = sub
+	}
+	if stored.sub == "" || (sub != "" && sub != stored.sub) {
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil), nil
 	}
 	// An expired refresh token would be refused with invalid_grant, which
@@ -414,17 +427,18 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		p.logger.Warn("account check skipped: configuration incomplete", "error", err)
 		return p.checkNotRedeemed(cfg, idClaims, stored)
 	}
-	if cfg.isGoogle() && idClaims != nil && !oidc.IssuedTo(idClaims, cfg.ClientID) {
-		// A Google sign-in without a refresh token leaves the stored state
-		// alone, so the token can outlive a change of client ID. Only the
-		// client it was issued to can redeem it (RFC 6749 section 6), and the
-		// refusal would read as an outage, which never ends the sessions, or
-		// as a revocation nobody made. The token is kept unpresented, so a
-		// mistaken client ID costs no one theirs.
-		p.logger.Warn("account check skipped: the stored refresh token was issued to another client ID, and only that client can redeem it; " +
-			"to check the account again, set Prompt under Provider connection to consent until everyone has signed in again")
-		return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
+	// A different issuer or client cannot redeem this grant. Decide before
+	// discovery so an outage at the new provider cannot keep old sessions
+	// sliding. A nil state keeps a rotating provider's outcome unknown.
+	if sub == "" || !cfg.ownsGrant(idClaims) {
+		p.logger.Warn("account check skipped: the stored grant cannot be matched to the configured issuer and client; sign in again")
+		if cfg.issuedByGoogle(idClaims) {
+			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
+		}
+		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil), nil
 	}
+	// Include grants saved before the per-grant cap was recorded.
+	stored.rememberGoogleCap(cfg)
 	// Discovery and the signing keys load before the budget check. On a cold
 	// cache, after a restart or a settings change, a slow provider would
 	// otherwise use up the budget before the refresh grant, and a rotated
@@ -436,14 +450,6 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	if err != nil {
 		p.logger.Warn("account check skipped: provider metadata unavailable", "error", err)
 		return p.checkNotRedeemed(cfg, idClaims, stored)
-	}
-	if !cfg.isGoogle() && cfg.issuedByGoogle(idClaims) {
-		// The issuer was changed from Google to another provider. Presenting
-		// Google's token there would hand it to that provider, and the
-		// refusal would read as a revocation nobody made. The token is kept
-		// unpresented, so changing the issuer back costs no one theirs.
-		p.logger.Warn("account check skipped: the stored refresh token came from Google, which is no longer the configured issuer")
-		return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
 	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minRefreshBudget {
 		p.logger.Warn("account check skipped: too little time left to redeem the refresh token")
@@ -466,11 +472,17 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 			uncertain.uncertain = true
 			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil, uncertain)
 		}
+		if cfg.isGoogle() && tokenErr.ReauthRequired {
+			// A Cloud session policy requires a fresh authorization. The
+			// old grant cannot satisfy it, even inside its token lifetime.
+			p.logger.Info("account check: Google requires a new sign-in")
+			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored.withoutRefresh())
+		}
 		if tokenErr.Code == "invalid_grant" {
 			// The token is dead either way. Dropping it stops later checks
 			// from presenting it again and from judging the old refusal by
 			// a lifetime setting entered afterwards.
-			return p.checkWithState(p.refreshRefused(cfg, stored, tokenErr), nil, stored.withoutRefresh())
+			return p.checkWithState(p.refreshRefused(cfg, stored), nil, stored.withoutRefresh())
 		}
 		if cfg.isGoogle() && slices.Contains(googleRestrictions, tokenErr.Code) {
 			// As an outage this would let the sessions slide for as long as
@@ -503,15 +515,21 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		// the last successful refresh keeps a refusal inside it a revocation
 		// for as long as the account is re-checked.
 		state.issuedAt = requested
+		if !state.capAt.IsZero() && !requested.Before(state.capAt) {
+			// A successful refresh past the old cap proves this grant
+			// outlived it, for example after the project was published.
+			state.capAt = time.Time{}
+		}
 	}
 
-	claims := identity
-	if iss, ok := claims["iss"].(string); !ok || oidc.MatchIssuer(cfg.Issuer, iss, cfg.isGoogle()) {
-		// A stored Google ID token may carry the schemeless issuer; the
-		// account key needs the exact one, as sign-in built it.
-		claims["iss"] = cfg.Issuer
+	// Only the identity claims may be reused when the refresh omits an
+	// ID token. Keep the canonical Google issuer for either accepted form.
+	claims := map[string]any{"iss": cfg.Issuer, "sub": stored.sub}
+	for _, name := range []string{"tid", "oid"} {
+		if value, ok := idClaims[name]; ok {
+			claims[name] = value
+		}
 	}
-	claims["sub"] = stored.sub
 	freshIDToken := token.IDToken != ""
 	if freshIDToken {
 		verified, err := client.VerifyIDToken(ctx, token.IDToken, oidc.Expectations{Subject: stored.sub})
@@ -570,7 +588,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 // by the provider's hint, or else by the Refresh token lifetime setting.
 // Otherwise the account cannot be checked, and the host falls back to its
 // absolute session age instead of signing the person out.
-func (p *Provider) refreshRefused(cfg Config, stored refreshFields, tokenErr *oidc.OAuthError) pluginv1.CheckAccountStatus {
+func (p *Provider) refreshRefused(cfg Config, stored refreshFields) pluginv1.CheckAccountStatus {
 	now := time.Now()
 	switch {
 	case stored.uncertain && !cfg.isGoogle():
@@ -579,35 +597,35 @@ func (p *Provider) refreshRefused(cfg Config, stored refreshFields, tokenErr *oi
 		// so a lost answer is taken to leave the stored token valid. If
 		// Google did rotate, a refusal after a lost answer would sign the
 		// person out.
-		p.logger.Info("account check: provider refused a refresh token that an earlier, unanswered refresh may have spent; treating it as expired",
-			"detail", tokenErr.Description)
+		p.logger.Info("account check: provider refused a refresh token that an earlier, unanswered refresh may have spent; treating it as expired")
+		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
+	case !stored.capAt.IsZero() && !now.Add(refreshExpiryMargin).Before(stored.capAt):
+		p.logger.Info("account check: Google refused a grant past its recorded absolute lifetime; treating it as expired")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	case cfg.RefreshTokenMaxLifetime > 0 && !stored.grantedAt.IsZero() &&
 		!now.Add(refreshExpiryMargin).Before(stored.grantedAt.Add(cfg.RefreshTokenMaxLifetime)):
 		p.logger.Info("account check: provider refused a refresh token past the configured refresh token absolute lifetime; treating it as expired",
-			"detail", tokenErr.Description, "absolute_lifetime", cfg.RefreshTokenMaxLifetime)
+			"absolute_lifetime", cfg.RefreshTokenMaxLifetime)
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	case !stored.expiresAt.IsZero():
 		// CheckAccount skips tokens past the hint, so this one was still valid.
-		p.logger.Info("account check: provider refused a refresh token that had not expired; treating it as revoked",
-			"detail", tokenErr.Description)
+		p.logger.Info("account check: provider refused a refresh token that had not expired; treating it as revoked")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED
 	case cfg.RefreshTokenLifetime > 0:
 		// A state with no recorded issue time cannot be placed inside the
 		// lifetime, so it counts as expired.
 		if !stored.issuedAt.IsZero() && now.Add(refreshExpiryMargin).Before(stored.issuedAt.Add(cfg.RefreshTokenLifetime)) {
 			p.logger.Info("account check: provider refused a refresh token inside the configured refresh token lifetime; treating it as revoked",
-				"detail", tokenErr.Description, "lifetime", cfg.RefreshTokenLifetime)
+				"lifetime", cfg.RefreshTokenLifetime)
 			return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED
 		}
 		p.logger.Info("account check: provider refused a refresh token not known to be inside the configured refresh token lifetime; treating it as expired",
-			"detail", tokenErr.Description, "lifetime", cfg.RefreshTokenLifetime)
+			"lifetime", cfg.RefreshTokenLifetime)
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	default:
-		p.logger.Warn("account check: provider refused the refresh token, but it reports no refresh-token lifetime, "+
-			"so an expired token cannot be told from a revoked one and the account is not signed out; "+
-			"to detect revocations, set Refresh token lifetime under Provider connection to the provider's refresh-token lifetime",
-			"detail", tokenErr.Description)
+		p.logger.Warn("account check: provider refused the refresh token, but it reports no refresh-token lifetime, " +
+			"so an expired token cannot be told from a revoked one and the account is not signed out; " +
+			"to detect revocations, set Refresh token lifetime under Provider connection to the provider's refresh-token lifetime")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	}
 }
@@ -673,7 +691,11 @@ func (p *Provider) EndSessionUrl(ctx context.Context, req *pluginv1.AuthEndSessi
 	query := endpoint.Query()
 	query.Set("client_id", cfg.ClientID)
 	if idToken := req.GetRefreshState().GetFields()[refreshIDToken].GetStringValue(); idToken != "" {
-		query.Set("id_token_hint", idToken)
+		// An installation can be repointed while an old identity is still
+		// linked. Do not pass its ID token to the replacement provider.
+		if claims, err := oidc.UnverifiedClaims(idToken); err == nil && cfg.ownsGrant(claims) {
+			query.Set("id_token_hint", idToken)
+		}
 	}
 	if redirect := req.GetPostLogoutRedirectUri(); redirect != "" {
 		query.Set("post_logout_redirect_uri", redirect)
@@ -753,16 +775,29 @@ func keepRefreshToken(cfg Config, token *oidc.TokenResponse) bool {
 // ID token for the end-session hint, and sub for checking refreshed tokens. A
 // state without refresh_token replaces an older one, so CheckAccount then
 // answers UNSUPPORTED instead of presenting a stale token; a refused or
-// expired token is cleared that way. The exception is a Google sign-in that
-// returns no refresh token: it sends no state, keeping the stored one.
+// expired token is cleared that way. An ordinary Google sign-in without
+// a new refresh token sends no state, keeping the stored one.
 type refreshFields struct {
 	refresh   string
 	expiresAt time.Time
 	issuedAt  time.Time
 	grantedAt time.Time
+	capAt     time.Time
 	uncertain bool
 	idToken   string
 	sub       string
+}
+
+// rememberGoogleCap keeps the absolute lifetime that applied to an existing
+// grant when the operator clears the setting after publishing a Testing
+// project. Unlike a provider expiry hint this only classifies refusals.
+func (f *refreshFields) rememberGoogleCap(cfg Config) {
+	if cfg.isGoogle() && cfg.RefreshTokenMaxLifetime > 0 && !f.grantedAt.IsZero() {
+		capAt := f.grantedAt.Add(cfg.RefreshTokenMaxLifetime)
+		if f.capAt.IsZero() || capAt.Before(f.capAt) {
+			f.capAt = capAt
+		}
+	}
 }
 
 // withoutRefresh drops the refresh token and what describes it, keeping the
@@ -778,6 +813,7 @@ func parseRefreshFields(state *structpb.Struct) refreshFields {
 		expiresAt: unixField(fields[refreshExpiresAt]),
 		issuedAt:  unixField(fields[refreshIssuedAt]),
 		grantedAt: unixField(fields[refreshGrantedAt]),
+		capAt:     unixField(fields[refreshCapAt]),
 		uncertain: fields[refreshUncertain].GetBoolValue(),
 		idToken:   fields[refreshIDToken].GetStringValue(),
 		sub:       fields[refreshSubject].GetStringValue(),
@@ -796,7 +832,7 @@ func (f refreshFields) toStruct() (*structpb.Struct, error) {
 	if f.refresh != "" {
 		fields[refreshToken] = f.refresh
 		for name, at := range map[string]time.Time{
-			refreshExpiresAt: f.expiresAt, refreshIssuedAt: f.issuedAt, refreshGrantedAt: f.grantedAt,
+			refreshExpiresAt: f.expiresAt, refreshIssuedAt: f.issuedAt, refreshGrantedAt: f.grantedAt, refreshCapAt: f.capAt,
 		} {
 			if !at.IsZero() {
 				fields[name] = float64(at.Unix())

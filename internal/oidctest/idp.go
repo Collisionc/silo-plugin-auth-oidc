@@ -124,7 +124,9 @@ type IdP struct {
 	// instead of a new one, as providers without rotation may.
 	EchoRefreshToken bool
 	// RefreshError, when set, refuses every refresh with this error code.
-	RefreshError string
+	RefreshError            string
+	RefreshErrorSubtype     string
+	RefreshErrorDescription string
 	// LoseRefreshResponse commits a refresh, rotation included, and then
 	// answers with this HTTP status instead of the tokens, or closes the
 	// connection without an answer when it is -1: the provider spent the
@@ -502,6 +504,14 @@ func (idp *IdP) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	var googleOffline bool
 	if idp.Google {
+		for _, prompt := range strings.Fields(query.Get("prompt")) {
+			switch prompt {
+			case "none", "select_account", "consent":
+			default:
+				http.Error(w, "unsupported Google prompt", http.StatusBadRequest)
+				return
+			}
+		}
 		user := query.Get("test_user")
 		consents := !idp.consented[user] || slices.Contains(strings.Fields(query.Get("prompt")), "consent")
 		googleOffline = consents && query.Get("access_type") == "offline"
@@ -572,7 +582,10 @@ func (idp *IdP) handleToken(w http.ResponseWriter, r *http.Request) {
 		idp.issueTokens(w, g, true, !idp.Google || g.googleOffline, "")
 	case "refresh_token":
 		if idp.RefreshError != "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": idp.RefreshError})
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": idp.RefreshError, "error_subtype": idp.RefreshErrorSubtype,
+				"error_description": idp.RefreshErrorDescription,
+			})
 			return
 		}
 		g, ok := idp.refreshes[r.PostForm.Get("refresh_token")]

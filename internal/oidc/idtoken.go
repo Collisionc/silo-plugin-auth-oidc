@@ -22,6 +22,9 @@ type Expectations struct {
 	CheckNonce bool
 	// Subject, when set, must equal the sub claim (refreshed tokens).
 	Subject string
+	// AuthenticatedSince requires a signed auth_time at or after this
+	// authorization started, measured in whole Unix seconds.
+	AuthenticatedSince time.Time
 }
 
 // VerifyIDToken checks the signature, iss, aud/azp, exp, iat, nbf, sub and,
@@ -188,13 +191,8 @@ func (c *Client) checkClaims(claims map[string]any, expect Expectations) error {
 	if !MatchIssuer(c.settings.Issuer, iss, c.settings.SchemelessIssuer) {
 		return fmt.Errorf("%w: iss %q does not match the issuer", ErrInvalidToken, iss)
 	}
-	if !audienceContains(claims["aud"], c.settings.ClientID) {
-		return fmt.Errorf("%w: aud does not include the client ID", ErrInvalidToken)
-	}
-	if azp, present := claims["azp"]; present {
-		if value, _ := azp.(string); value != c.settings.ClientID {
-			return fmt.Errorf("%w: azp is not the client ID", ErrInvalidToken)
-		}
+	if err := checkClient(claims, c.settings.ClientID); err != nil {
+		return err
 	}
 	sub, _ := claims["sub"].(string)
 	if sub == "" {
@@ -217,6 +215,12 @@ func (c *Client) checkClaims(claims map[string]any, expect Expectations) error {
 	}
 	if iat.After(now.Add(clockSkew)) {
 		return fmt.Errorf("%w: iat is in the future", ErrInvalidToken)
+	}
+	if !expect.AuthenticatedSince.IsZero() {
+		authTime, ok := numericDate(claims["auth_time"])
+		if !ok || authTime.Before(expect.AuthenticatedSince) || authTime.After(iat) || authTime.After(now) {
+			return fmt.Errorf("%w: a fresh sign-in is required but auth_time is missing, stale or invalid", ErrInvalidToken)
+		}
 	}
 	if nbf, ok := numericDate(claims["nbf"]); ok && nbf.After(now.Add(clockSkew)) {
 		return fmt.Errorf("%w: token not valid yet", ErrInvalidToken)
@@ -264,9 +268,20 @@ func decodeClaims(payload []byte) (map[string]any, error) {
 	return claims, nil
 }
 
-// IssuedTo reports whether an ID token's claims name clientID as an audience.
+// IssuedTo applies the same audience and authorized party checks to a
+// previously verified ID token as to a new one.
 func IssuedTo(claims map[string]any, clientID string) bool {
-	return audienceContains(claims["aud"], clientID)
+	return checkClient(claims, clientID) == nil
+}
+
+func checkClient(claims map[string]any, clientID string) error {
+	if !audienceContains(claims["aud"], clientID) {
+		return fmt.Errorf("%w: aud does not include the client ID", ErrInvalidToken)
+	}
+	if azp, present := claims["azp"]; present && azp != clientID {
+		return fmt.Errorf("%w: azp is not the client ID", ErrInvalidToken)
+	}
+	return nil
 }
 
 func audienceContains(aud any, clientID string) bool {
