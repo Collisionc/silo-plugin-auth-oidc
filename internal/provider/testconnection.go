@@ -196,14 +196,14 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 		scopeMessage += fmt.Sprintf(" Not advertised by the provider: %s. Some providers refuse the sign-in for unknown scopes.", strings.Join(missing, ", "))
 	}
 	if cfg.isGoogle() {
-		scopeMessage += " Google linking and Login require a published, verified app with Session age claims enabled." +
-			" Sign in to Google after starting the flow in Silo. An existing session alone cannot provide a fresh auth_time."
+		scopeMessage += " Google linking and Always ask for credentials (login) require a published, verified Google app with Session age claims turned on." +
+			" The person must sign in to Google after starting the flow in Silo, since an existing Google browser session cannot provide a fresh auth_time."
 	}
 	switch {
 	case cfg.googleOffline():
-		scopeMessage += " Silo requests access_type=offline. Leave Prompt blank to let Google ask for missing consent." +
-			" Linking always requests consent. If Google already has consent but Silo lacks a working refresh token," +
-			" set Prompt to consent until the affected people sign in again, then clear it." +
+		scopeMessage += " Silo requests access_type=offline. Leave Prompt on Provider default so Google asks for consent when needed" +
+			" (linking always requests consent). If Google already has consent but Silo has no working refresh token," +
+			" set Prompt to consent until the affected people sign in again, then switch back to Provider default." +
 			" Google's refresh tokens stop working after six months without use, and Silo counts Refresh token lifetime from the last successful refresh."
 		if cfg.RefreshTokenLifetime > 0 {
 			scopeMessage += fmt.Sprintf(" Refresh token lifetime is %s, so a refusal within it counts as a revocation:"+
@@ -213,14 +213,19 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 				" set it to 180d to detect revocations."
 		}
 		if cfg.RefreshTokenMaxLifetime > 0 {
-			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s. A refusal at or after that age counts as expiry.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
+			scopeMessage += fmt.Sprintf(" Refresh token absolute lifetime is %s, so a refusal at or after that age counts as expiry.", strings.TrimSpace(cfg.lifetimeInputs[labelRefreshMaxLifetime]))
 		}
 		if extraGoogleScopes {
-			scopeMessage += " If the project has user type External and is in Testing, set Refresh token absolute lifetime to 7d." +
-				" With these scopes Google ends refresh tokens 7 days after consent. Without the cap, expiry can look like a revocation."
+			if cfg.RefreshTokenMaxLifetime > 0 {
+				scopeMessage += " For an External project in Testing, Google ends refresh tokens for these scopes 7 days after consent," +
+					" so Refresh token absolute lifetime should be at most 7d."
+			} else {
+				scopeMessage += " If the project has user type External and is in Testing, set Refresh token absolute lifetime to 7d:" +
+					" with these scopes Google ends refresh tokens 7 days after consent, and without the cap expiry can look like a revocation."
+			}
 		}
 		if extraGoogleScopes || cfg.RefreshTokenMaxLifetime > 0 {
-			scopeMessage += " After publishing or reducing scopes, keep the cap until Silo has replaced or dropped all tokens subject to it."
+			scopeMessage += " After publishing or reducing scopes, keep the cap until Silo has replaced or dropped all affected tokens."
 		}
 	case cfg.RequestOfflineAccess:
 		scopeMessage += " Silo re-checks accounts with the refresh token when the provider grants offline_access." +
@@ -237,8 +242,8 @@ func (p *Provider) TestConnection(ctx context.Context, req *pluginv1.AuthTestCon
 				" otherwise enter the realm's Offline Session Idle (30d by default)."
 		}
 	default:
-		scopeMessage += " Request offline access is off. Silo can still re-check an account with a stored refresh token until the person's next sign-in." +
-			" Without a usable token, sessions get an absolute age limit."
+		scopeMessage += " Request offline access is off, so new sign-ins do not store refresh tokens." +
+			" Silo still re-checks accounts with a stored refresh token until the person's next sign-in, and sessions without a usable token get an absolute age limit."
 	}
 	run.pass(stepScopes, "Scopes", scopeMessage)
 

@@ -327,13 +327,14 @@ func TestGoogleFreshLoginRequiresSignedAuthTime(t *testing.T) {
 	cfg.connection["request_offline_access"] = false
 	p := newGoogleProvider(t, idp, cfg)
 	for _, tt := range []struct {
-		name     string
-		authTime any
+		name       string
+		authTime   any
+		wantDetail string
 	}{
-		{"missing", nil},
-		{"invalid", "now"},
-		{"existing session", time.Now().Add(-time.Minute).Unix()},
-		{"future", time.Now().Add(time.Hour).Unix()},
+		{"missing", nil, "auth_time is missing"},
+		{"invalid", "now", "auth_time is invalid"},
+		{"existing session", time.Now().Add(-time.Minute).Unix(), "auth_time is older than this sign-in"},
+		{"future", time.Now().Add(time.Hour).Unix(), "auth_time is invalid"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			idp.Set(func(idp *oidctest.IdP) {
@@ -345,7 +346,7 @@ func TestGoogleFreshLoginRequiresSignedAuthTime(t *testing.T) {
 			})
 			for _, req := range []*pluginv1.InitAuthorizeRequest{{Linking: true}, {Prompt: "login"}} {
 				result := signInWith(t, p, idp, "alice", req)
-				requireDenial(t, result.account, pluginv1.AuthDenial_AUTH_DENIAL_INVALID_CREDENTIALS, "auth_time")
+				requireDenial(t, result.account, pluginv1.AuthDenial_AUTH_DENIAL_INVALID_CREDENTIALS, tt.wantDetail)
 				query := mustQuery(t, result.init.GetAuthorizeUrl())
 				if query.Get("prompt") != "select_account" || !query.Has("claims") || query.Has("access_type") {
 					t.Error("fresh login without offline access must request account selection and auth_time only")
@@ -419,7 +420,7 @@ func TestGoogleTestingCapSurvivesPublishing(t *testing.T) {
 	idp.Revoke()
 	requireStatus(t, checkAccount(t, published, active.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
 	// If the first check after publishing finds an expired grant instead,
-	// the previous cap still protects that user from a false revocation.
+	// the previous cap still protects that person from a false revocation.
 	expired := checkAccount(t, published, old)
 	requireStatus(t, expired, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
 	requireStateKeys(t, expired.GetAccount().GetRefreshState(), refreshIDToken, refreshSubject)
@@ -466,7 +467,7 @@ func TestGoogleConnectionTestMessage(t *testing.T) {
 	typed := baseSettings(idp)
 	typed.connection["scopes"] = "openid email profile offline_access"
 	blank := stepsByID(runTest(t, p, typed))[stepScopes].GetMessage()
-	for _, want := range []string{"access_type=offline", "Leave Prompt blank", "Prompt to consent", "set it to 180d", "Session age claims"} {
+	for _, want := range []string{"access_type=offline", "Leave Prompt on Provider default", "Prompt to consent", "set it to 180d", "Session age claims"} {
 		if !strings.Contains(blank, want) {
 			t.Errorf("scopes message lacks %q: %q", want, blank)
 		}

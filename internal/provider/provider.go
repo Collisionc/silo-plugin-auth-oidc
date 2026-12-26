@@ -236,9 +236,11 @@ func (c Config) authRequest(prompt string, linking bool) (oidc.AuthRequest, erro
 	return request, err
 }
 
-// Google supports account selection but cannot force reauthentication.
-// For linking and an effective login prompt, also require a signed auth_time
-// proving a new login during this request. Consent alone cannot prove it.
+// googlePrompt builds Google's prompt parameter and reports whether the
+// sign-in requires a fresh auth_time. Google supports account selection but
+// cannot force reauthentication, so linking and an effective login prompt
+// require a signed auth_time proving a new sign-in during this request;
+// consent alone cannot prove it.
 // https://developers.google.com/identity/siwg/security-bundle
 func (c Config) googlePrompt(prompt string, linking bool) (string, bool, error) {
 	values := strings.Fields(prompt)
@@ -249,7 +251,7 @@ func (c Config) googlePrompt(prompt string, linking bool) (string, bool, error) 
 		return "none", false, nil
 	}
 	if slices.Contains(values, "create") {
-		return "", false, errors.New("the create prompt is unsupported by Google")
+		return "", false, errors.New("Google does not support the create prompt")
 	}
 	fresh := linking || slices.Contains(values, "login")
 	var prompts []string
@@ -431,7 +433,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	// discovery so an outage at the new provider cannot keep old sessions
 	// sliding. A nil state keeps a rotating provider's outcome unknown.
 	if sub == "" || !cfg.ownsGrant(idClaims) {
-		p.logger.Warn("account check skipped: the stored grant cannot be matched to the configured issuer and client; sign in again")
+		p.logger.Warn("account check skipped: the stored refresh token does not match the configured issuer and client ID")
 		if cfg.issuedByGoogle(idClaims) {
 			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
 		}
@@ -475,7 +477,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		if cfg.isGoogle() && tokenErr.ReauthRequired {
 			// A Cloud session policy requires a fresh authorization. The
 			// old grant cannot satisfy it, even inside its token lifetime.
-			p.logger.Info("account check: Google requires a new sign-in")
+			p.logger.Info("account check: Google requires reauthentication; dropping the refresh token instead of treating it as revoked")
 			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored.withoutRefresh())
 		}
 		if tokenErr.Code == "invalid_grant" {
@@ -600,7 +602,7 @@ func (p *Provider) refreshRefused(cfg Config, stored refreshFields) pluginv1.Che
 		p.logger.Info("account check: provider refused a refresh token that an earlier, unanswered refresh may have spent; treating it as expired")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	case !stored.capAt.IsZero() && !now.Add(refreshExpiryMargin).Before(stored.capAt):
-		p.logger.Info("account check: Google refused a grant past its recorded absolute lifetime; treating it as expired")
+		p.logger.Info("account check: Google refused a refresh token past its recorded absolute lifetime; treating it as expired")
 		return pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED
 	case cfg.RefreshTokenMaxLifetime > 0 && !stored.grantedAt.IsZero() &&
 		!now.Add(refreshExpiryMargin).Before(stored.grantedAt.Add(cfg.RefreshTokenMaxLifetime)):
@@ -771,12 +773,13 @@ func keepRefreshToken(cfg Config, token *oidc.TokenResponse) bool {
 
 // refreshFields is the refresh_state: the refresh token, its expiry hint
 // (when there is one), when it was issued, when the sign-in first granted a
-// refresh token, whether an earlier refresh ended with an unknown outcome, the
-// ID token for the end-session hint, and sub for checking refreshed tokens. A
-// state without refresh_token replaces an older one, so CheckAccount then
-// answers UNSUPPORTED instead of presenting a stale token; a refused or
-// expired token is cleared that way. An ordinary Google sign-in without
-// a new refresh token sends no state, keeping the stored one.
+// refresh token, any recorded Google absolute cap, whether an earlier refresh
+// ended with an unknown outcome, the ID token for the end-session hint, and
+// sub for checking refreshed tokens. A state without refresh_token replaces an
+// older one, so CheckAccount then answers UNSUPPORTED instead of presenting a
+// stale token; a refused or expired token is cleared that way. An ordinary
+// Google sign-in without a new refresh token sends no state, keeping the
+// stored one.
 type refreshFields struct {
 	refresh   string
 	expiresAt time.Time

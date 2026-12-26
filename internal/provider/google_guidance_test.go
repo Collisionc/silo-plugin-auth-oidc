@@ -28,10 +28,17 @@ func TestGoogleTestingLifetimeGuidance(t *testing.T) {
 				t.Fatalf("connection test failed: %+v", resp.GetSteps())
 			}
 			msg := stepsByID(resp)[stepScopes].GetMessage()
-			for _, phrase := range []string{"External", "Testing", "set Refresh token absolute lifetime to 7d"} {
+			for _, phrase := range []string{"External", "Testing"} {
 				if strings.Contains(msg, phrase) != tt.testingCap {
 					t.Errorf("want %q present=%v in %q", phrase, tt.testingCap, msg)
 				}
+			}
+			wantSetCap := tt.testingCap && tt.maxLifetime == ""
+			if strings.Contains(msg, "set Refresh token absolute lifetime to 7d") != wantSetCap {
+				t.Errorf("want set-7d prompt=%v in %q", wantSetCap, msg)
+			}
+			if wantAtMost := tt.testingCap && tt.maxLifetime != ""; strings.Contains(msg, "at most 7d") != wantAtMost {
+				t.Errorf("want at-most-7d note=%v in %q", wantAtMost, msg)
 			}
 			if !tt.testingCap && strings.Contains(msg, "Not advertised") {
 				t.Errorf("identity scopes flagged as unknown: %q", msg)

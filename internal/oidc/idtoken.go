@@ -28,7 +28,7 @@ type Expectations struct {
 }
 
 // VerifyIDToken checks the signature, iss, aud/azp, exp, iat, nbf, sub and,
-// when asked, nonce. It returns the token's claims.
+// when asked, nonce and auth_time. It returns the token's claims.
 func (c *Client) VerifyIDToken(ctx context.Context, raw string, expect Expectations) (map[string]any, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("%w: the token response has no id_token", ErrInvalidToken)
@@ -217,9 +217,16 @@ func (c *Client) checkClaims(claims map[string]any, expect Expectations) error {
 		return fmt.Errorf("%w: iat is in the future", ErrInvalidToken)
 	}
 	if !expect.AuthenticatedSince.IsZero() {
-		authTime, ok := numericDate(claims["auth_time"])
-		if !ok || authTime.Before(expect.AuthenticatedSince) || authTime.After(iat) || authTime.After(now) {
-			return fmt.Errorf("%w: a fresh sign-in is required but auth_time is missing, stale or invalid", ErrInvalidToken)
+		rawAuthTime, present := claims["auth_time"]
+		if !present || rawAuthTime == nil {
+			return fmt.Errorf("%w: a fresh sign-in is required, but auth_time is missing", ErrInvalidToken)
+		}
+		authTime, ok := numericDate(rawAuthTime)
+		if !ok || authTime.After(iat) || authTime.After(now) {
+			return fmt.Errorf("%w: auth_time is invalid", ErrInvalidToken)
+		}
+		if authTime.Before(expect.AuthenticatedSince) {
+			return fmt.Errorf("%w: a fresh sign-in is required, but auth_time is older than this sign-in", ErrInvalidToken)
 		}
 	}
 	if nbf, ok := numericDate(claims["nbf"]); ok && nbf.After(now.Add(clockSkew)) {

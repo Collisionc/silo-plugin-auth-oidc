@@ -83,8 +83,9 @@ const (
 const maxRequestURIBytes = 2048
 
 // OAuthError is an OAuth 2.0 error response from the token endpoint or the
-// pushed authorization request endpoint. Only known codes are safe to show.
-// Neither endpoint's error description is safe to log.
+// pushed authorization request endpoint. Code is limited to known OAuth error
+// codes (or unknown_error), and error descriptions are discarded, because a
+// provider may echo request values in either.
 type OAuthError struct {
 	Endpoint string
 	Status   int
@@ -114,8 +115,10 @@ func (e *AnswerError) Error() string {
 
 func (e *AnswerError) Unwrap() error { return ErrConfig }
 
-// knownOAuthErrors are safe to report in logs, denials and connection tests.
-// Unknown codes, like error descriptions, may echo request values.
+// knownOAuthErrors are the standard OAuth and OIDC error codes (from RFC 6749,
+// RFC 9126, RFC 9101, and OpenID Connect Core) safe to report in logs, denials,
+// and connection tests. Unknown codes, like error descriptions, may echo
+// request values.
 var knownOAuthErrors = []string{
 	"invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
 	"unsupported_grant_type", "invalid_scope", "access_denied", "unsupported_response_type",
@@ -600,7 +603,7 @@ type AuthRequest struct {
 	Scopes        []string
 	Prompt        string
 	LoginHint     string
-	// RequestAuthTime asks for the user's most recent authentication time
+	// RequestAuthTime asks for the person's most recent authentication time
 	// in the signed ID token. The caller checks it on code exchange.
 	RequestAuthTime bool
 	// AccessType is Google's access_type parameter; offline asks Google for
@@ -650,8 +653,8 @@ func (c *Client) AuthCodeURL(doc *Discovery, request AuthRequest) (string, error
 // another URL.
 //
 // Network errors, timeouts, 5xx and 429 answers wrap ErrUnavailable. A JSON
-// OAuth error is an *OAuthError without a description. Any other answer is
-// an *AnswerError. Neither repeats text from the answer.
+// OAuth error is an *OAuthError. Any other answer is an *AnswerError. Neither
+// repeats text from the answer.
 func (c *Client) PushAuthorization(ctx context.Context, doc *Discovery, request AuthRequest) (string, error) {
 	parEndpoint := string(doc.PushedAuthorizationRequestEndpoint)
 	if parEndpoint == "" {
