@@ -436,6 +436,42 @@ func TestGoogleClientChangeStopsUsingTheOldToken(t *testing.T) {
 	})
 }
 
+// Google's refresh token means nothing to another provider. After a change of
+// issuer, presenting it would hand it to that provider, and the refusal would
+// read as a revocation nobody made.
+func TestGoogleTokenIsNotSentToAnotherIssuer(t *testing.T) {
+	for _, iss := range []string{"exact", "schemeless"} {
+		t.Run(iss+" iss in the stored ID token", func(t *testing.T) {
+			google := googleIdP(t)
+			if iss == "schemeless" {
+				bare := strings.TrimPrefix(google.Issuer, "https://")
+				google.Set(func(idp *oidctest.IdP) {
+					idp.MutateIDToken = func(claims map[string]any) { claims["iss"] = bare }
+				})
+			}
+			p := newGoogleProvider(t, google, withLifetime(baseSettings(google), "180d"))
+			account := signIn(t, p, google, "alice").account
+			requireAccount(t, account)
+
+			other := newIdP(t)
+			if err := p.Configure(context.Background(), withLifetime(baseSettings(other), "30d").entries(t)); err != nil {
+				t.Fatal(err)
+			}
+			resp := checkAccount(t, p, account)
+			requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+			if tokenCount(other) != 0 {
+				t.Error("Google's refresh token was presented to the new issuer")
+			}
+
+			// The token was kept, so changing the issuer back resumes the checks.
+			if err := p.Configure(context.Background(), withLifetime(baseSettings(google), "180d").entries(t)); err != nil {
+				t.Fatal(err)
+			}
+			requireStatus(t, checkAccount(t, p, resp.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+		})
+	}
+}
+
 // Google names admin_policy_enforced as the error once a Workspace
 // administrator restricts a service Silo asks for. Read as an outage, it would
 // let the sessions slide without end.

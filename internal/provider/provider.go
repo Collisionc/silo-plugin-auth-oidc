@@ -426,6 +426,14 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 		p.logger.Warn("account check skipped: provider metadata unavailable", "error", err)
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
 	}
+	if !cfg.isGoogle() && cfg.issuedByGoogle(idClaims) {
+		// The issuer was changed from Google to another provider. Presenting
+		// Google's token there would hand it to that provider, and the
+		// refusal would read as a revocation nobody made. The token is kept
+		// unpresented, so changing the issuer back costs no one theirs.
+		p.logger.Warn("account check skipped: the stored refresh token came from Google, which is no longer the configured issuer")
+		return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
+	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minRefreshBudget {
 		p.logger.Warn("account check skipped: too little time left to redeem the refresh token")
 		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil

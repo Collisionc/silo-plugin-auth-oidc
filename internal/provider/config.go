@@ -302,11 +302,21 @@ func (c Config) googleOffline() bool {
 
 // isGoogle reports whether the issuer is exactly Google's.
 func (c Config) isGoogle() bool {
-	google := c.googleIssuer
-	if google == "" {
-		google = oidc.GoogleIssuer
+	return c.Issuer == c.google()
+}
+
+// issuedByGoogle reports whether ID token claims name Google as the issuer,
+// in either form Google documents, whatever issuer is configured now.
+func (c Config) issuedByGoogle(claims map[string]any) bool {
+	iss, _ := claims["iss"].(string)
+	return oidc.MatchIssuer(c.google(), iss, true)
+}
+
+func (c Config) google() string {
+	if c.googleIssuer != "" {
+		return c.googleIssuer
 	}
-	return c.Issuer == google
+	return oidc.GoogleIssuer
 }
 
 // hasGroupRules reports whether allowed or admin groups are set.
