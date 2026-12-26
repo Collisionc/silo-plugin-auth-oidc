@@ -238,9 +238,9 @@ token lifetime** the refusal counts as a revocation, even for someone who has
 just signed in. The plugin drops the token either way, so the account then
 stays unchecked until a sign-in with consent.
 
-Silo counts a refusal as unsupported, not as a revocation, when the re-check
-before it did not finish, for example because Google's signing keys could not
-be loaded or the client secret was wrong, or when Silo lost its answer.
+Silo counts a refusal as unsupported, not as a revocation, when it lost the
+answer to the re-check before it, for example because the plugin stopped
+during that check.
 
 **Lifetimes.** Enter `180d` as **Refresh token lifetime**: Google ends refresh
 tokens after six months without use, and with Google the plugin counts the

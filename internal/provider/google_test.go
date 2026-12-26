@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"log/slog"
@@ -393,6 +394,64 @@ func TestGoogleLostRefreshAnswerKeepsRevocations(t *testing.T) {
 	idp.Set(func(idp *oidctest.IdP) { idp.LoseRefreshResponse = 0 })
 	idp.Revoke()
 	requireStatus(t, checkAccount(t, p, lost.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_NOT_PERMITTED)
+}
+
+// Silo does not know a check's outcome until an answer settles it, and counts
+// the next refusal as unsupported until then. An answer with a refresh_state
+// settles it, so a check that could not redeem the token hands it back, or an
+// outage would hide a revocation that follows it.
+func TestGoogleUnredeemedTokenIsHandedBack(t *testing.T) {
+	tests := []struct {
+		name    string
+		outage  func(*oidctest.IdP)
+		change  func(connection map[string]any)
+		timeout time.Duration
+	}{
+		{name: "signing keys do not load", outage: func(idp *oidctest.IdP) { idp.JWKSStatus = 503 }},
+		{name: "signing keys hang", outage: func(idp *oidctest.IdP) { idp.JWKSDelay = time.Minute }, timeout: 2 * time.Second},
+		{name: "client secret refused", outage: func(idp *oidctest.IdP) { idp.ClientSecret = "rotated-at-google" }},
+		{name: "settings incomplete", change: func(connection map[string]any) { connection["client_id"] = "" }},
+		{name: "issuer mistyped", change: func(connection map[string]any) { connection["issuer_url"] = connection["issuer_url"].(string) + "/" }},
+		{name: "too little time left", timeout: minRefreshBudget - time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			idp := googleIdP(t)
+			account := signIn(t, newGoogleProvider(t, idp, baseSettings(idp)), idp, "alice").account
+			requireAccount(t, account)
+			cfg := baseSettings(idp)
+			if tt.change != nil {
+				tt.change(cfg.connection)
+			}
+			// A new provider holds no signing keys, so the check loads them.
+			p := newGoogleProvider(t, idp, cfg)
+			if tt.outage != nil {
+				idp.Set(tt.outage)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), cmp.Or(tt.timeout, time.Minute))
+			defer cancel()
+			resp := checkAccountCtx(t, ctx, p, account)
+			if ctx.Err() != nil {
+				t.Error("the answer came after Silo stopped waiting for it")
+			}
+			requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE)
+			if got, want := storedRefreshToken(resp.GetAccount()), storedRefreshToken(account); got != want {
+				t.Errorf("refresh token in the answer = %q, want the stored one", got)
+			}
+		})
+	}
+	t.Run("another issuer may have rotated it: no state", func(t *testing.T) {
+		idp := newIdP(t)
+		account := signIn(t, newProvider(t, baseSettings(idp)), idp, "alice").account
+		requireAccount(t, account)
+		p := newProvider(t, baseSettings(idp))
+		idp.Set(func(idp *oidctest.IdP) { idp.JWKSStatus = 503 })
+		resp := checkAccount(t, p, account)
+		requireStatus(t, resp, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE)
+		if state := resp.GetAccount().GetRefreshState(); state != nil {
+			t.Errorf("refresh_state = %v, want none", state.AsMap())
+		}
+	})
 }
 
 // A sign-in without a refresh token leaves the stored one in place, so it can

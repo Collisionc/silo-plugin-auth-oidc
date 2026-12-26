@@ -405,7 +405,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	cfg, client, err := p.current()
 	if err != nil {
 		p.logger.Warn("account check skipped: configuration incomplete", "error", err)
-		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
+		return p.checkNotRedeemed(cfg, idClaims, stored)
 	}
 	if cfg.isGoogle() && idClaims != nil && !oidc.IssuedTo(idClaims, cfg.ClientID) {
 		// A Google sign-in without a refresh token leaves the stored state
@@ -421,10 +421,14 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	// Discovery and the signing keys load before the budget check. On a cold
 	// cache, after a restart or a settings change, a slow provider would
 	// otherwise use up the budget before the refresh grant, and a rotated
-	// token would be spent with too little time left to hand it back.
-	if err := client.Prepare(ctx); err != nil {
+	// token would be spent with too little time left to hand it back. The load
+	// itself stops early enough for the answer to reach the host.
+	loadCtx, cancelLoad := withResponseReserve(ctx)
+	err = client.Prepare(loadCtx)
+	cancelLoad()
+	if err != nil {
 		p.logger.Warn("account check skipped: provider metadata unavailable", "error", err)
-		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
+		return p.checkNotRedeemed(cfg, idClaims, stored)
 	}
 	if !cfg.isGoogle() && cfg.issuedByGoogle(idClaims) {
 		// The issuer was changed from Google to another provider. Presenting
@@ -436,7 +440,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 	}
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minRefreshBudget {
 		p.logger.Warn("account check skipped: too little time left to redeem the refresh token")
-		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
+		return p.checkNotRedeemed(cfg, idClaims, stored)
 	}
 	// The grant and every call after it stop early enough for the answer,
 	// which may carry a rotated token, to reach the host.
@@ -471,7 +475,7 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
 		}
 		p.logger.Warn("account check: refresh failed", "error", err)
-		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
+		return p.checkNotRedeemed(cfg, idClaims, stored)
 	}
 
 	// The refresh token was redeemed. From here on every answer carries the
@@ -626,6 +630,21 @@ func (p *Provider) checkWithState(
 	}
 	account.RefreshState = state
 	return checkStatus(checkStatusValue, account), nil
+}
+
+// checkNotRedeemed answers UNAVAILABLE for a check that did not redeem the
+// stored refresh token. Silo does not know a check's outcome until an answer
+// settles it, and counts the next refusal as unsupported until then; an answer
+// with a refresh_state settles it. Google does not rotate refresh tokens, so a
+// stored token from Google is still the current one, and handing it back keeps
+// an outage from hiding a revocation that follows it. Another provider may
+// have rotated the token in an earlier check whose answer Silo lost, which the
+// plugin cannot see, so there the outcome stays open.
+func (p *Provider) checkNotRedeemed(cfg Config, idClaims map[string]any, stored refreshFields) (*pluginv1.CheckAccountResponse, error) {
+	if !cfg.issuedByGoogle(idClaims) {
+		return checkStatus(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil), nil
+	}
+	return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNAVAILABLE, nil, stored)
 }
 
 // EndSessionUrl returns the provider's end_session_endpoint with
