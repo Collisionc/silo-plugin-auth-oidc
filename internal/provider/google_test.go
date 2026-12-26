@@ -531,20 +531,24 @@ func TestGoogleTokenIsNotSentToAnotherIssuer(t *testing.T) {
 	}
 }
 
-// Google names admin_policy_enforced as the error once a Workspace
-// administrator restricts a service Silo asks for. Read as an outage, it would
-// let the sessions slide without end.
-func TestGoogleAdminRestrictionIsNotAnOutage(t *testing.T) {
-	idp := googleIdP(t)
-	p := newGoogleProvider(t, idp, withLifetime(baseSettings(idp), "180d"))
-	account := signIn(t, p, idp, "alice").account
-	requireAccount(t, account)
-	idp.Set(func(idp *oidctest.IdP) { idp.RefreshError = "admin_policy_enforced" })
-	restricted := checkAccount(t, p, account)
-	requireStatus(t, restricted, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
-	// The token was kept, so checks resume once the restriction is lifted.
-	idp.Set(func(idp *oidctest.IdP) { idp.RefreshError = "" })
-	requireStatus(t, checkAccount(t, p, restricted.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+// Google refuses a refresh with these errors for as long as the account may
+// not use Silo's client. Read as an outage, they would let the sessions slide
+// without end.
+func TestGoogleRestrictionIsNotAnOutage(t *testing.T) {
+	for _, code := range []string{"admin_policy_enforced", "org_internal", "access_denied"} {
+		t.Run(code, func(t *testing.T) {
+			idp := googleIdP(t)
+			p := newGoogleProvider(t, idp, withLifetime(baseSettings(idp), "180d"))
+			account := signIn(t, p, idp, "alice").account
+			requireAccount(t, account)
+			idp.Set(func(idp *oidctest.IdP) { idp.RefreshError = code })
+			restricted := checkAccount(t, p, account)
+			requireStatus(t, restricted, pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED)
+			// The token was kept, so checks resume once the restriction is lifted.
+			idp.Set(func(idp *oidctest.IdP) { idp.RefreshError = "" })
+			requireStatus(t, checkAccount(t, p, restricted.GetAccount()), pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_ACTIVE)
+		})
+	}
 }
 
 // Google documents iss as "https://accounts.google.com or

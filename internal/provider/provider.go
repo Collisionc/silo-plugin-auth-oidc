@@ -59,6 +59,13 @@ const (
 // they would be stale.
 var identityClaims = []string{"iss", "sub", "tid", "oid"}
 
+// googleRestrictions are the errors with which Google refuses a refresh while
+// the account may not use Silo's client. Its token endpoint documents the
+// first two: a Workspace administrator's policy, and a Google Cloud project
+// limited to one organization. The third is from a public report of a refresh
+// refused with "Account restricted".
+var googleRestrictions = []string{"admin_policy_enforced", "org_internal", "access_denied"}
+
 // Provider serves AuthProvider and AuthProviderChecks. The zero value is not
 // usable; call New.
 type Provider struct {
@@ -465,13 +472,10 @@ func (p *Provider) CheckAccount(ctx context.Context, req *pluginv1.CheckAccountR
 			// a lifetime setting entered afterwards.
 			return p.checkWithState(p.refreshRefused(cfg, stored, tokenErr), nil, stored.withoutRefresh())
 		}
-		if cfg.isGoogle() && tokenErr.Code == "admin_policy_enforced" {
-			// Google documents this error for a refresh token that stopped
-			// working because a Workspace administrator restricted a service
-			// Silo asks for. As an outage it would let the sessions slide
-			// for as long as the restriction stands. The token is kept in
-			// case the restriction is lifted.
-			p.logger.Warn("account check: a Google Workspace administrator's policy blocks the refresh; the account cannot be checked while it does", "error", err)
+		if cfg.isGoogle() && slices.Contains(googleRestrictions, tokenErr.Code) {
+			// As an outage this would let the sessions slide for as long as
+			// the restriction stands. The token is kept in case it is lifted.
+			p.logger.Warn("account check: Google does not let the account use Silo's client; the account cannot be checked while that lasts", "error", err)
 			return p.checkWithState(pluginv1.CheckAccountStatus_CHECK_ACCOUNT_STATUS_UNSUPPORTED, nil, stored)
 		}
 		p.logger.Warn("account check: refresh failed", "error", err)

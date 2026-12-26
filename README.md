@@ -262,11 +262,14 @@ and client ID, and has a larger limit per account across all clients; past
 either, it drops the oldest without warning. A token dropped within the
 lifetime reads as a revocation and signs the person out.
 
-**Workspace restrictions.** Google documents `admin_policy_enforced` as the
-error for a refresh token that stopped working because a Workspace
-administrator restricted a service Silo asks for. The plugin then answers that
-it cannot check the account, so its sessions end at Silo's age limit, and
-keeps the token in case the restriction is lifted.
+**Restrictions.** Google can refuse a refresh because a Workspace
+administrator restricted a service Silo asks for (`admin_policy_enforced`),
+because the Google Cloud project is limited to one organization
+(`org_internal`) or, by one public report, because the account is restricted
+(`access_denied`). The plugin then answers that it cannot check the account,
+so its sessions end at Silo's age limit, and keeps the token in case the
+restriction is lifted. If Google has revoked the token by then, the next
+refusal counts as a revocation within **Refresh token lifetime**.
 
 ## Dependency Model
 
